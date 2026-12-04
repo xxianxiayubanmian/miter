@@ -37,13 +37,15 @@ try {
     do {
         $app = Get-Process -Name 'miter' -ErrorAction SilentlyContinue |
             Where-Object { $_.Path -eq $binary } | Select-Object -First 1
-        if ($app -and $app.MainWindowHandle -ne 0 -and (Test-Path -LiteralPath $ready) -and (Get-Content -LiteralPath $ready -Raw) -eq 'ready') {
+        $windowReady = $app -and $app.MainWindowHandle -ne 0 -and $app.Responding
+        $shellReady = (Test-Path -LiteralPath $ready) -and (Get-Content -LiteralPath $ready -Raw) -eq 'ready'
+        if ($windowReady -and $shellReady) {
             Write-Host "PASS: packaged Miter $Version starts its GUI and a native ConPTY shell"
             exit 0
         }
         Start-Sleep -Milliseconds 250
     } until ([DateTime]::UtcNow -ge $deadline)
-    throw 'The native GUI or ConPTY shell did not become ready'
+    throw "Packaged Miter did not become ready: PID=$($app.Id), responsive window=$windowReady, ConPTY shell=$shellReady"
 } finally {
     Get-Process -Name 'miter' -ErrorAction SilentlyContinue |
         Where-Object { $_.Path -eq (Join-Path $work 'Miter\bin\miter.exe') } | ForEach-Object {
