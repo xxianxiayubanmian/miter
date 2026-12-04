@@ -814,7 +814,8 @@ fi
 
 info "Building the native launcher"
 clang_bin=$(xcrun --sdk macosx --find clang 2>/dev/null) || die "clang not found through xcrun"
-"$clang_bin" -arch "$target_arch" -mmacosx-version-min="$min_macos" \
+sdk_path=$(xcrun --sdk macosx --show-sdk-path) || die "macOS SDK not found through xcrun"
+"$clang_bin" -isysroot "$sdk_path" -arch "$target_arch" -mmacosx-version-min="$min_macos" \
     -DMITER_PIXBUF_VERSION="\"$pixbuf_version\"" \
     -O2 -Wall -Wextra -o "$macos_dir/Miter" "$script_dir/launcher.c"
 chmod 755 "$macos_dir/Miter"

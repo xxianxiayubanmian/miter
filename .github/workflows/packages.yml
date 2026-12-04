@@ -3,8 +3,7 @@ name: Native packages
 on:
   workflow_dispatch:
   push:
-    branches: [build/native-packages]
-    tags: ['v*']
+    branches: [build/native-packages, build/native-packages-macos, build/native-packages-windows]
 
 permissions:
   contents: read
@@ -15,6 +14,7 @@ concurrency:
 
 jobs:
   ubuntu:
+    if: github.ref_name != 'build/native-packages-macos' && github.ref_name != 'build/native-packages-windows'
     name: Ubuntu 24.04 x64
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -47,6 +47,7 @@ jobs:
           retention-days: 7
 
   macos:
+    if: github.ref_name != 'build/native-packages-windows'
     name: macOS 15+ Apple Silicon
     runs-on: macos-15
     timeout-minutes: 35
@@ -76,7 +77,11 @@ jobs:
           version=$(target/release/miter --version)
           version=${version#Miter }
           packaging/macos/build-app.sh --binary target/release/miter --output-dir dist/macos --min-macos 15.0 --version "$version"
-          packaging/smoke-unix.sh "$PWD/dist/macos/Miter.app/Contents/MacOS/Miter" "$version"
+          mountpoint="$RUNNER_TEMP/Miter disk image"
+          mkdir -p "$mountpoint"
+          hdiutil attach "dist/macos/Miter-$version-arm64.dmg" -readonly -nobrowse -mountpoint "$mountpoint"
+          trap 'hdiutil detach "$mountpoint"' EXIT
+          packaging/smoke-unix.sh "$mountpoint/Miter.app/Contents/MacOS/Miter" "$version"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: miter-macos-arm64
@@ -85,6 +90,7 @@ jobs:
           retention-days: 7
 
   windows:
+    if: github.ref_name != 'build/native-packages-macos'
     name: Windows x64 (native)
     runs-on: windows-2025
     timeout-minutes: 40
