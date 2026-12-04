@@ -27,9 +27,16 @@ $fixture = @{
     shellArgs = @('-NoLogo', '-NoProfile', '-NoExit', '-Command', $command)
     localDirectory = $env:USERPROFILE
 }
-$fixture | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $env:MISAKI_NATIVE_PROFILE -Encoding utf8NoBOM
 $app = $null
 try {
+    $fixture | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $env:MISAKI_NATIVE_PROFILE -Encoding utf8NoBOM
+    # Elevated runners can create files owned by Administrators rather than the user SID.
+    $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+    $acl = Get-Acl -LiteralPath $env:MISAKI_NATIVE_PROFILE
+    if ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $user.Value) {
+        $acl.SetOwner($user)
+        Set-Acl -LiteralPath $env:MISAKI_NATIVE_PROFILE -AclObject $acl
+    }
     Expand-Archive -LiteralPath $archivePath -DestinationPath $work
     $root = Join-Path $work 'Miter'
     $binary = Join-Path $root 'bin\miter.exe'
