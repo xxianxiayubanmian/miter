@@ -376,13 +376,18 @@ is_system_path() {
     return 1
 }
 
+dylib_id() {
+    otool -D "$1" 2>/dev/null | awk 'NR == 2 { print }'
+}
+
 depseq=0
 process_file() {
-    local pfile=$1 psource=$2 pdeps dep resolved pbase pdest
+    local pfile=$1 psource=$2 pdeps dep resolved pbase pdest self_id
     [ -f "$pfile" ] || return 0
     [ -f "$psource" ] || psource=$pfile
     depseq=$((depseq + 1))
     pdeps="$work/deps.$depseq"
+    self_id=$(dylib_id "$psource") || self_id=
     otool -L "$psource" 2>/dev/null | awk '
         NR > 1 && /\(compatibility version/ {
             line = $0
@@ -394,6 +399,7 @@ process_file() {
 
     while IFS= read -r dep; do
         [ -n "$dep" ] || continue
+        [ "$dep" != "$self_id" ] || continue
         is_system_dep "$dep" && continue
         resolved=$(resolve_dep "$dep" "$psource") || die "cannot resolve dependency $dep of $psource"
         [ -f "$resolved" ] || die "dependency does not exist: $dep (from $psource)"
@@ -589,7 +595,7 @@ done < "$work/changes"
 
 while IFS= read -r copied; do
     [ -n "$copied" ] || continue
-    if otool -l "$copied" 2>/dev/null | grep -q 'LC_ID_DYLIB'; then
+    if [ -n "$(dylib_id "$copied")" ]; then
         install_name_tool -id "@executable_path/../Frameworks/$(basename "$copied")" "$copied"
     fi
 done < "$work/copied"
@@ -838,7 +844,10 @@ verify_no_homebrew() {
     while IFS= read -r dep; do
         [ -n "$dep" ] || continue
         case "$dep" in
-            /usr/lib/*|/System/*|/Library/Apple/*|@executable_path/../Frameworks/*) ;;
+            /usr/lib/*|/System/*|/Library/Apple/*) ;;
+            @executable_path/../Frameworks/*|@executable_path/../Resources/lib/*)
+                [ -f "$macos_dir/${dep#@executable_path/}" ] || die "missing bundled library in $file: $dep"
+                ;;
             *) die "unexpected non-system dependency in $file: $dep" ;;
         esac
     done < <(otool -L "$file" 2>/dev/null | awk '
@@ -859,6 +868,9 @@ done < "$work/code-bins"
 find "$resources_dir/lib" -type f \( -name '*.so' -o -name '*.dylib' \) -print > "$work/resource-bins"
 while IFS= read -r file; do
     [ -n "$file" ] || continue
+    if [ -n "$(dylib_id "$file")" ]; then
+        install_name_tool -id "@executable_path/../Resources/${file#"$resources_dir"/}" "$file"
+    fi
     delete_all_rpaths "$file"
 done < "$work/resource-bins"
 while IFS= read -r file; do
@@ -866,7 +878,7 @@ while IFS= read -r file; do
     verify_no_homebrew "$file"
 done < "$work/resource-bins"
 
-if grep -R -F -e "$homebrew_prefix" -e "/Cellar/" -e "/opt/homebrew/" "$resources_dir" >/dev/null 2>&1; then
+if grep -RI -F -e "$homebrew_prefix" -e "/Cellar/" -e "/opt/homebrew/" "$resources_dir" >/dev/null 2>&1; then
     die "Homebrew paths still present under Contents/Resources"
 fi
 
