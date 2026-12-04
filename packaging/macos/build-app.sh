@@ -546,10 +546,17 @@ if [ -d "$immodules_dest" ]; then
     [ -x "$immodules_query" ] || immodules_query=$(command -v gtk-query-immodules-3.0 || true)
     find -L "$immodules_dest" -maxdepth 1 -type f -name '*.so' -print > "$work/immodules-dest.found"
     if [ -n "$immodules_query" ] && [ -x "$immodules_query" ] && [ -s "$work/immodules-dest.found" ]; then
-        if "$immodules_query" $(cat "$work/immodules-dest.found") > "$work/immodules.cache.raw" 2>"$work/immodules.cache.err"; then
-            grep -v '^#' "$work/immodules.cache.raw" \
-                | sed -E "s#\"[^\"]*/gtk-3.0/[^\"/]+/immodules/([^\"/]+)\"#\"@executable_path/../Resources/lib/gtk-3.0/3.0.0/immodules/\1\"#g" \
-                > "$res_lib/gtk-3.0/3.0.0/immodules.cache"
+        immodules=()
+        while IFS= read -r imfile; do
+            immodules+=("$imfile")
+        done < "$work/immodules-dest.found"
+        if "$immodules_query" "${immodules[@]}" > "$work/immodules.cache.raw" 2>"$work/immodules.cache.err"; then
+            # We do not ship GTK's gettext catalogs. Clear the catalog directory
+            # recorded by the query tool, independently of the module path.
+            sed -E -e '/^#/d' \
+                -e 's#^"[^"]*/gtk-3.0/[^"/]+/immodules/([^"/]+)"$#"@executable_path/../Resources/lib/gtk-3.0/3.0.0/immodules/\1"#' \
+                -e 's#"/[^\"]*/share/locale"#""#' \
+                "$work/immodules.cache.raw" > "$res_lib/gtk-3.0/3.0.0/immodules.cache"
         else
             warn "gtk-query-immodules-3.0 failed; input-method modules will use GTK defaults"
         fi
@@ -626,6 +633,14 @@ schemas_src="$homebrew_prefix/share/glib-2.0/schemas"
 [ -d "$schemas_src" ] || die "GLib schemas not found under Homebrew"
 mkdir -p "$res_share/glib-2.0/schemas"
 cp -RL "$schemas_src/." "$res_share/glib-2.0/schemas/"
+# The GNOME desktop and screensaver artwork is not part of the bundle.
+for schema in background screensaver; do
+    schema_path="$res_share/glib-2.0/schemas/org.gnome.desktop.$schema.gschema.xml"
+    [ -f "$schema_path" ] || continue
+    sed -E "s#<default>'file://[^']*'</default>#<default>''</default>#" \
+        "$schema_path" > "$work/$schema.gschema.xml"
+    mv "$work/$schema.gschema.xml" "$schema_path"
+done
 glib_compile="$glib_prefix/bin/glib-compile-schemas"
 [ -x "$glib_compile" ] || glib_compile=$(command -v glib-compile-schemas || true)
 [ -n "$glib_compile" ] && [ -x "$glib_compile" ] || die "glib-compile-schemas is required (install glib)"
