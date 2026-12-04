@@ -878,8 +878,13 @@ while IFS= read -r file; do
     verify_no_homebrew "$file"
 done < "$work/resource-bins"
 
-if grep -RI -F -e "$homebrew_prefix" -e "/Cellar/" -e "/opt/homebrew/" "$resources_dir" >/dev/null 2>&1; then
-    die "Homebrew paths still present under Contents/Resources"
+# Notices may describe upstream build paths; only runtime resources use them.
+if grep -rIl -F -e "$homebrew_prefix" -e "/Cellar/" -e "/opt/homebrew/" \
+    "$res_etc" "$res_lib" "$res_share" > "$work/brew-paths"; then
+    cat "$work/brew-paths" >&2
+    die "Homebrew paths still present in the bundled runtime resources"
+else
+    [ "$?" -eq 1 ] || die "could not scan bundled runtime resources"
 fi
 
 info "Ad-hoc signing the bundle"
