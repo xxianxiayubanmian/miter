@@ -363,10 +363,7 @@ impl ProcessPane {
         let endpoint = self.endpoint.clone();
         let weak = Rc::downgrade(self);
         ui::background_work(
-            move || {
-                let output = exec(&endpoint, PROCESS_CMD, EXEC_TIMEOUT)?;
-                Ok(parse_processes(&output))
-            },
+            move || collect_processes(&endpoint),
             move |result| {
                 let Some(pane) = weak.upgrade() else {
                     return;
@@ -546,6 +543,111 @@ impl ProcessPane {
     }
 }
 
+// A local Windows or macOS session has no guaranteed GNU `ps`, so its process
+// list comes from sysinfo. Remote SSH sessions keep the Linux `ps` collector.
+#[cfg(any(windows, target_os = "macos"))]
+fn collect_processes(endpoint: &Endpoint) -> ui::TaskResult<Vec<ProcessRow>> {
+    if matches!(endpoint, Endpoint::Local) {
+        return local_processes();
+    }
+    let output = exec(endpoint, PROCESS_CMD, EXEC_TIMEOUT)?;
+    Ok(parse_processes(&output))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn collect_processes(endpoint: &Endpoint) -> ui::TaskResult<Vec<ProcessRow>> {
+    let output = exec(endpoint, PROCESS_CMD, EXEC_TIMEOUT)?;
+    Ok(parse_processes(&output))
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn local_processes() -> ui::TaskResult<Vec<ProcessRow>> {
+    use std::sync::{LazyLock, Mutex};
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind, Users};
+
+    struct ProcessState {
+        system: System,
+        users: Users,
+    }
+
+    static STATE: LazyLock<Mutex<ProcessState>> = LazyLock::new(|| {
+        Mutex::new(ProcessState {
+            system: System::new(),
+            users: Users::new_with_refreshed_list(),
+        })
+    });
+    let mut state = STATE
+        .lock()
+        .map_err(|_| anyhow::anyhow!("进程采样状态不可用"))?;
+    let ProcessState { system, users } = &mut *state;
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing()
+            .with_memory()
+            .with_cpu()
+            .with_user(UpdateKind::OnlyIfNotSet)
+            .with_cmd(UpdateKind::OnlyIfNotSet),
+    );
+    system.refresh_memory();
+    let total_memory = system.total_memory();
+
+    let mut rows = Vec::with_capacity(system.processes().len());
+    for (pid, process) in system.processes() {
+        let memory = process.memory();
+        let mem = if total_memory > 0 {
+            memory as f64 * 100.0 / total_memory as f64
+        } else {
+            0.0
+        };
+        let user = process
+            .user_id()
+            .and_then(|uid| users.get_user_by_id(uid))
+            .map(|user| user.name().to_string())
+            .unwrap_or_default();
+        let comm = process.name().to_string_lossy().into_owned();
+        let args = if process.cmd().is_empty() {
+            comm.clone()
+        } else {
+            process
+                .cmd()
+                .iter()
+                .map(|arg| arg.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        rows.push(ProcessRow {
+            pid: pid.as_u32().to_string(),
+            ppid: process
+                .parent()
+                .map(|parent| parent.as_u32().to_string())
+                .unwrap_or_default(),
+            user,
+            cpu: format!("{:.1}", f64::from(process.cpu_usage())),
+            mem: format!("{mem:.1}"),
+            rss: memory / 1024,
+            etime: format_etime(process.run_time()),
+            comm,
+            args,
+        });
+    }
+    Ok(rows)
+}
+
+/// Format a run time the way GNU `ps` renders `etime`.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn format_etime(seconds: u64) -> String {
+    let days = seconds / 86_400;
+    let hours = (seconds % 86_400) / 3_600;
+    let minutes = (seconds % 3_600) / 60;
+    let rest = seconds % 60;
+    if days > 0 {
+        format!("{days}-{hours:02}:{minutes:02}:{rest:02}")
+    } else {
+        format!("{hours:02}:{minutes:02}:{rest:02}")
+    }
+}
+
 fn format_kb(kb: u64) -> String {
     let bytes = kb as f64 * 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
@@ -664,5 +766,12 @@ mod tests {
         assert_eq!(format_kb(512), "512 KB");
         assert_eq!(format_kb(2048), "2.0 MB");
         assert_eq!(format_kb(2 * 1024 * 1024), "2.00 GB");
+    }
+
+    #[test]
+    fn portable_run_time_matches_ps_etime() {
+        assert_eq!(format_etime(0), "00:00:00");
+        assert_eq!(format_etime(3_723), "01:02:03");
+        assert_eq!(format_etime(2 * 86_400 + 11_045), "2-03:04:05");
     }
 }

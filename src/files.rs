@@ -619,7 +619,9 @@ impl Browser {
             wire_click(button, browser, |browser| {
                 if let Some(name) = prompt_text(&browser.window, "新建文本文件", "文件名", "")
                 {
-                    let path = file_backend::child_path(&browser.current.borrow(), &name);
+                    let path = browser
+                        .backend
+                        .target_path(&browser.current.borrow(), &name);
                     match path {
                         Ok(path) => browser.edit_text(path, None),
                         Err(error) => browser.set_status(&error.to_string(), true),
@@ -809,13 +811,29 @@ impl Browser {
         }
         let path = self.current.borrow().clone();
         let mut segments: Vec<(String, PathBuf)> = Vec::new();
-        if path.is_absolute() {
-            let mut accumulated = PathBuf::from("/");
-            segments.push(("/".to_string(), accumulated.clone()));
+        let text = path.to_string_lossy();
+        if !self.is_local && text.starts_with('/') {
+            let mut accumulated = String::from("/");
+            segments.push(("/".into(), PathBuf::from(&accumulated)));
+            for part in text.split('/').filter(|part| !part.is_empty()) {
+                if accumulated != "/" {
+                    accumulated.push('/');
+                }
+                accumulated.push_str(part);
+                segments.push((part.into(), PathBuf::from(&accumulated)));
+            }
+        } else if self.is_local && path.is_absolute() {
+            let mut accumulated = PathBuf::new();
             for component in path.components() {
-                if let Component::Normal(part) = component {
-                    accumulated.push(part);
-                    segments.push((part.to_string_lossy().into_owned(), accumulated.clone()));
+                accumulated.push(component.as_os_str());
+                match component {
+                    Component::RootDir => {
+                        segments.push((accumulated.display().to_string(), accumulated.clone()))
+                    }
+                    Component::Normal(part) => {
+                        segments.push((part.to_string_lossy().into_owned(), accumulated.clone()))
+                    }
+                    _ => (),
                 }
             }
         } else {
@@ -868,7 +886,13 @@ impl Browser {
     fn go_up(self: &Rc<Self>) {
         let current = self.current.borrow().clone();
         if let Some(parent) = current.parent() {
-            let parent = normalize_path(parent);
+            let parent = if self.is_local {
+                normalize_path(parent)
+            } else if parent.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                parent.to_path_buf()
+            };
             if parent.as_path() != current.as_path() {
                 self.navigate(parent);
             }
@@ -884,16 +908,19 @@ impl Browser {
                 self.navigate(PathBuf::from("."));
                 return;
             }
-            if let Some(path) = raw.strip_prefix("~/") {
-                self.navigate(PathBuf::from(".").join(path.trim_start_matches('/')));
-                return;
-            }
+            let next = if let Some(path) = raw.strip_prefix("~/") {
+                PathBuf::from(path.trim_start_matches('/'))
+            } else if raw.starts_with('/') {
+                PathBuf::from(raw)
+            } else {
+                let current = self.current.borrow();
+                let dir = current.to_string_lossy();
+                PathBuf::from(format!("{}/{raw}", dir.trim_end_matches('/')))
+            };
+            self.navigate(next);
+            return;
         }
-        let candidate = if self.is_local {
-            expand_home(raw)
-        } else {
-            PathBuf::from(raw)
-        };
+        let candidate = expand_home(raw);
         let next = if candidate.is_absolute() {
             candidate
         } else {
@@ -1190,7 +1217,7 @@ impl Browser {
                 let Some(name) = file.file_name().and_then(|name| name.to_str()) else {
                     continue;
                 };
-                let Ok(target) = file_backend::child_path(&dir, name) else {
+                let Ok(target) = backend.target_path(&dir, name) else {
                     continue;
                 };
                 match backend.exists(&target).await {
@@ -1745,19 +1772,13 @@ fn human_size(bytes: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
-#[cfg(unix)]
-#[cfg(not(unix))]
-fn format_time(_seconds: u64) -> String {
-    String::new()
-}
-
 fn normalize_path(path: &Path) -> PathBuf {
     let mut output = PathBuf::new();
     let absolute = path.is_absolute();
     for component in path.components() {
         match component {
             Component::Prefix(prefix) => output.push(prefix.as_os_str()),
-            Component::RootDir => output.push("/"),
+            Component::RootDir => output.push(component.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
                 if matches!(output.components().next_back(), Some(Component::Normal(_))) {

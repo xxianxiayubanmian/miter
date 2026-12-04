@@ -5,9 +5,16 @@
 //! The whole [`WorkspaceData`] payload (settings, bookmarks, quick commands and
 //! anything kept in `imported`) is serialised as JSON and sealed with
 //! AES-256-GCM before it reaches disk. The random 256-bit key lives in a
-//! separate `profile.key` file. Both files are written with mode `0600` and the
-//! profile directory is created with mode `0700`; the key and data are also
-//! rejected if they belong to another user.
+//! separate `profile.key` file.
+//!
+//! On Unix both files are written with mode `0600` and the profile directory is
+//! created with mode `0700`; on Windows the key is additionally sealed with
+//! user-scoped DPAPI and files we create get a protected DACL containing only
+//! the current user. In both cases the key and data are rejected if they
+//! belong to another user, and Windows also rejects symbolic links and other
+//! reparse points. A key copied from another platform is not trusted: the
+//! encrypted `gcm:` backup export is the portable exchange format, so a Windows
+//! install only accepts its own DPAPI-protected key file.
 //!
 //! The key sits next to the data so a whole directory copy or a stolen disk can
 //! still be decrypted by anyone who obtains that directory. This is an
@@ -33,7 +40,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::{Read, Write};
+#[cfg(unix)]
+use std::io::Read;
+use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use tempfile::{Builder, NamedTempFile};
@@ -85,7 +95,11 @@ impl Profile {
         }
 
         let base = config_home().ok_or_else(|| {
-            anyhow!("无法确定配置目录：请设置 HOME、XDG_CONFIG_HOME 或 MISAKI_NATIVE_PROFILE")
+            #[cfg(windows)]
+            let guidance = "无法确定配置目录：请设置 MISAKI_NATIVE_PROFILE、XDG_CONFIG_HOME、APPDATA 或 USERPROFILE";
+            #[cfg(not(windows))]
+            let guidance = "无法确定配置目录：请设置 HOME、XDG_CONFIG_HOME 或 MISAKI_NATIVE_PROFILE";
+            anyhow!(guidance)
         })?;
         let primary = base.join(NATIVE_DIR);
         let legacy = base.join(LEGACY_NATIVE_DIR);
@@ -116,6 +130,7 @@ impl Profile {
         if !meta.is_file() {
             bail!("配置文件不是普通文件：{}", self.data_path.display());
         }
+        check_not_reparse(&self.data_path)?;
         check_owner(&meta, &self.data_path)?;
         if meta.len() > MAX_PROFILE_BYTES {
             bail!("配置文件过大（>{} MiB）", MAX_PROFILE_BYTES / 1024 / 1024);
@@ -161,6 +176,7 @@ impl Profile {
                 if !meta.is_file() {
                     bail!("配置文件路径不是普通文件：{}", self.data_path.display());
                 }
+                check_not_reparse(&self.data_path)?;
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
@@ -214,6 +230,7 @@ impl Profile {
         if !meta.is_dir() {
             bail!("配置目录不是目录：{}", self.directory.display());
         }
+        check_not_reparse(&self.directory)?;
         check_owner(&meta, &self.directory)?;
         // Only tighten a directory this module created. A user-provided
         // directory may intentionally be shared; the files themselves remain
@@ -236,20 +253,35 @@ impl Profile {
         if !meta.file_type().is_file() {
             bail!("密钥文件必须是普通文件：{}", self.key_path.display());
         }
+        check_not_reparse(&self.key_path)?;
         check_owner(&meta, &self.key_path)?;
-        if meta.len() as usize != KEY_LEN {
+        if !valid_stored_key_length(meta.len()) {
             bail!("密钥文件长度无效：{}", self.key_path.display());
         }
         // Repair permissions on older copies before reading the key.
+        #[cfg(unix)]
         if meta.mode() & 0o077 != 0 {
             set_mode(&self.key_path, 0o600)?;
         }
-        let mut key = Zeroizing::new(vec![0u8; KEY_LEN]);
-        fs::File::open(&self.key_path)
-            .with_context(|| format!("无法打开密钥 {}", self.key_path.display()))?
-            .read_exact(&mut key[..])
-            .context("无法读取完整密钥")?;
-        Ok(Some(key))
+
+        #[cfg(unix)]
+        {
+            let mut key = Zeroizing::new(vec![0u8; KEY_LEN]);
+            fs::File::open(&self.key_path)
+                .with_context(|| format!("无法打开密钥 {}", self.key_path.display()))?
+                .read_exact(&mut key[..])
+                .context("无法读取完整密钥")?;
+            Ok(Some(key))
+        }
+
+        #[cfg(windows)]
+        {
+            let bytes = Zeroizing::new(
+                fs::read(&self.key_path)
+                    .with_context(|| format!("无法读取密钥 {}", self.key_path.display()))?,
+            );
+            Ok(Some(decode_stored_key(&bytes, &self.key_path)?))
+        }
     }
 
     fn key_for_write(&self) -> Result<Zeroizing<Vec<u8>>> {
@@ -261,7 +293,13 @@ impl Profile {
         rand_bytes(&mut key[..]).context("无法生成随机加密密钥")?;
         let parent = parent_dir(&self.key_path);
         let mut tmp = private_tempfile(parent)?;
+        #[cfg(unix)]
         tmp.write_all(&key[..]).context("无法写入临时密钥")?;
+        #[cfg(windows)]
+        {
+            let stored = encode_stored_key(&key[..])?;
+            tmp.write_all(&stored[..]).context("无法写入临时密钥")?;
+        }
         tmp.as_file().sync_all().context("无法同步临时密钥")?;
 
         match tmp.persist_noclobber(&self.key_path) {
@@ -423,6 +461,22 @@ pub fn legacy_source() -> Option<PathBuf> {
             roots.push(path);
         }
     }
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let path = PathBuf::from(appdata);
+            if path.is_absolute() {
+                roots.push(path);
+            }
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            let path = PathBuf::from(home);
+            if path.is_absolute() {
+                roots.push(path.join(".config"));
+            }
+        }
+    }
+    #[cfg(not(windows))]
     if let Some(home) = std::env::var_os("HOME") {
         let path = PathBuf::from(home);
         if !path.as_os_str().is_empty() {
@@ -555,22 +609,50 @@ pub fn export_backup(path: &Path, data: &WorkspaceData, password: &str) -> Resul
 }
 
 fn migrate_profile(legacy: &Path, primary: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(primary)
         .with_context(|| format!("无法创建配置目录 {}", primary.display()))?;
-    fs::set_permissions(primary, fs::Permissions::from_mode(0o700)).ok();
+    set_mode(primary, 0o700).ok();
     for name in [PROFILE_FILE, KEY_FILE] {
         let source = legacy.join(name);
         if !source.exists() {
             bail!("旧配置缺少 {}", source.display());
         }
+        let meta = fs::symlink_metadata(&source)
+            .with_context(|| format!("无法检查 {}", source.display()))?;
+        if !meta.is_file() {
+            bail!("旧配置中的 {} 不是普通文件", source.display());
+        }
+        check_not_reparse(&source)?;
+        check_owner(&meta, &source)?;
         let target = primary.join(name);
         fs::copy(&source, &target).with_context(|| format!("无法迁移 {}", source.display()))?;
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).ok();
+        set_mode(&target, 0o600).ok();
     }
     Ok(())
 }
 
+#[cfg(windows)]
+fn config_home() -> Option<PathBuf> {
+    // An explicit XDG override is honoured on every platform.
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        let path = PathBuf::from(xdg);
+        if path.is_absolute() {
+            return Some(path);
+        }
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let path = PathBuf::from(appdata);
+        if path.is_absolute() {
+            return Some(path);
+        }
+    }
+    std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .map(|home| home.join("AppData").join("Roaming"))
+}
+
+#[cfg(not(windows))]
 fn config_home() -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
         let path = PathBuf::from(xdg);
@@ -615,6 +697,7 @@ fn has_legacy_files(directory: &Path) -> bool {
     .any(|name| directory.join(name).is_file())
 }
 
+#[cfg(unix)]
 fn check_owner(meta: &fs::Metadata, path: &Path) -> Result<()> {
     let euid = unsafe { libc::geteuid() };
     if meta.uid() != euid {
@@ -628,9 +711,343 @@ fn check_owner(meta: &fs::Metadata, path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) -> Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
         .with_context(|| format!("无法设置权限 {}", path.display()))
+}
+
+#[cfg(unix)]
+fn sync_dir(directory: &Path) {
+    if let Ok(dir) = fs::File::open(directory) {
+        let _ = dir.sync_all();
+    }
+}
+
+#[cfg(unix)]
+fn check_not_reparse(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn valid_stored_key_length(length: u64) -> bool {
+    length == KEY_LEN as u64
+}
+
+#[cfg(windows)]
+const DPAPI_KEY_MAGIC: &[u8] = b"miter-dpapi-key-v1\0";
+#[cfg(windows)]
+const KEY_ENTROPY: &[u8] = b"misaki-native-profile-key:v1";
+#[cfg(windows)]
+const MAX_STORED_KEY_BYTES: u64 = 64 * 1024;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+#[cfg(windows)]
+fn wide_path(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(windows)]
+fn check_not_reparse(path: &Path) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("无法检查 {}", path.display()));
+        }
+    };
+    if meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        bail!("{} 是符号链接或重解析点；拒绝使用", path.display());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn valid_stored_key_length(length: u64) -> bool {
+    length > DPAPI_KEY_MAGIC.len() as u64 && length <= MAX_STORED_KEY_BYTES
+}
+
+#[cfg(windows)]
+fn current_user_sid() -> Result<Vec<usize>> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TokenUser};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            bail!(
+                "无法打开当前 Windows 用户令牌：{}",
+                std::io::Error::last_os_error()
+            );
+        }
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            let error = std::io::Error::last_os_error();
+            CloseHandle(token);
+            bail!("无法确定当前 Windows 用户 SID：{error}");
+        }
+        let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buffer = vec![0usize; words];
+        if GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        ) == 0
+        {
+            let error = std::io::Error::last_os_error();
+            CloseHandle(token);
+            bail!("无法读取当前 Windows 用户 SID：{error}");
+        }
+        CloseHandle(token);
+        Ok(buffer)
+    }
+}
+
+#[cfg(windows)]
+fn token_user_sid(buffer: &[usize]) -> windows_sys::Win32::Security::PSID {
+    use windows_sys::Win32::Security::TOKEN_USER;
+    unsafe { (*(buffer.as_ptr() as *const TOKEN_USER)).User.Sid }
+}
+
+#[cfg(windows)]
+fn check_owner(_meta: &fs::Metadata, path: &Path) -> Result<()> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::GetNamedSecurityInfoW;
+    use windows_sys::Win32::Security::{
+        EqualSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    };
+
+    check_not_reparse(path)?;
+    let user = current_user_sid()?;
+    let user_sid = token_user_sid(&user);
+    let mut owner: PSID = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            wide_path(path).as_ptr(),
+            1, // SE_FILE_OBJECT
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        bail!(
+            "无法读取 {} 的所有者：{}",
+            path.display(),
+            std::io::Error::from_raw_os_error(status as i32)
+        );
+    }
+    let owned_by_user = unsafe { EqualSid(owner, user_sid) } != 0;
+    unsafe {
+        LocalFree(descriptor as *mut std::ffi::c_void);
+    }
+    if !owned_by_user {
+        bail!("{} 不属于当前 Windows 用户；拒绝使用", path.display());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn set_mode(path: &Path, _mode: u32) -> Result<()> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SetEntriesInAclW,
+        SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, NO_INHERITANCE, PROTECTED_DACL_SECURITY_INFORMATION,
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    };
+    use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+
+    let is_directory = fs::symlink_metadata(path)
+        .map(|meta| meta.is_dir())
+        .unwrap_or(false);
+    let user = current_user_sid()?;
+    let sid = token_user_sid(&user);
+    let entry = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: FILE_ALL_ACCESS,
+        grfAccessMode: GRANT_ACCESS,
+        grfInheritance: if is_directory {
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT
+        } else {
+            NO_INHERITANCE
+        },
+        Trustee: TRUSTEE_W {
+            pMultipleTrustee: std::ptr::null_mut(),
+            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_USER,
+            ptstrName: sid.cast(),
+        },
+    };
+    let mut acl: *mut ACL = std::ptr::null_mut();
+    let status = unsafe { SetEntriesInAclW(1, &entry, std::ptr::null(), &mut acl) };
+    if status != 0 {
+        bail!(
+            "无法为 {} 构造访问控制列表：{}",
+            path.display(),
+            std::io::Error::from_raw_os_error(status as i32)
+        );
+    }
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            wide_path(path).as_ptr(),
+            1, // SE_FILE_OBJECT
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            acl,
+            std::ptr::null_mut(),
+        )
+    };
+    unsafe {
+        LocalFree(acl as *mut std::ffi::c_void);
+    }
+    if status != 0 {
+        bail!(
+            "无法设置 {} 的访问权限：{}",
+            path.display(),
+            std::io::Error::from_raw_os_error(status as i32)
+        );
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn sync_dir(_directory: &Path) {}
+
+#[cfg(windows)]
+fn encode_stored_key(key: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
+    };
+
+    if key.len() != KEY_LEN {
+        bail!("加密密钥长度无效");
+    }
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: key.len() as u32,
+        pbData: key.as_ptr() as *mut u8,
+    };
+    let entropy = CRYPT_INTEGER_BLOB {
+        cbData: KEY_ENTROPY.len() as u32,
+        pbData: KEY_ENTROPY.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptProtectData(
+            &input,
+            std::ptr::null(),
+            &entropy,
+            std::ptr::null(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    };
+    if ok == 0 {
+        bail!(
+            "无法使用 Windows DPAPI 保护配置密钥：{}",
+            std::io::Error::last_os_error()
+        );
+    }
+    if output.pbData.is_null() {
+        bail!("Windows DPAPI 未返回受保护的密钥");
+    }
+    let mut stored = Zeroizing::new(Vec::with_capacity(
+        DPAPI_KEY_MAGIC.len() + output.cbData as usize,
+    ));
+    stored.extend_from_slice(DPAPI_KEY_MAGIC);
+    stored.extend_from_slice(unsafe {
+        std::slice::from_raw_parts(output.pbData, output.cbData as usize)
+    });
+    unsafe {
+        LocalFree(output.pbData as *mut std::ffi::c_void);
+    }
+    Ok(stored)
+}
+
+#[cfg(windows)]
+fn decode_stored_key(bytes: &[u8], path: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
+    };
+
+    let Some(blob) = bytes.strip_prefix(DPAPI_KEY_MAGIC) else {
+        bail!(
+            "密钥文件不是 Windows 本机保护的格式：{}；请使用加密导出/导入迁移配置",
+            path.display()
+        );
+    };
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: blob.len() as u32,
+        pbData: blob.as_ptr() as *mut u8,
+    };
+    let entropy = CRYPT_INTEGER_BLOB {
+        cbData: KEY_ENTROPY.len() as u32,
+        pbData: KEY_ENTROPY.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    let mut description = std::ptr::null_mut();
+    let ok = unsafe {
+        CryptUnprotectData(
+            &input,
+            &mut description,
+            &entropy,
+            std::ptr::null(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    };
+    if !description.is_null() {
+        unsafe {
+            LocalFree(description as *mut std::ffi::c_void);
+        }
+    }
+    if ok == 0 {
+        bail!(
+            "无法用当前 Windows 用户解密密钥 {}：{}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+    if output.pbData.is_null() {
+        bail!("Windows DPAPI 未返回解密的密钥");
+    }
+    let key = Zeroizing::new(unsafe {
+        std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec()
+    });
+    unsafe {
+        LocalFree(output.pbData as *mut std::ffi::c_void);
+    }
+    if key.len() != KEY_LEN {
+        bail!("密钥文件长度无效：{}", path.display());
+    }
+    Ok(key)
 }
 
 fn private_tempfile(directory: &Path) -> Result<NamedTempFile> {
@@ -651,12 +1068,6 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         .map_err(|err| anyhow!("无法原子替换配置文件 {}：{}", path.display(), err.error))?;
     sync_dir(directory);
     Ok(())
-}
-
-fn sync_dir(directory: &Path) {
-    if let Ok(dir) = fs::File::open(directory) {
-        let _ = dir.sync_all();
-    }
 }
 
 fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
@@ -2252,6 +2663,7 @@ fn order_ids(value: &Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
 
     const FULL_BACKUP: &str = r#"{
@@ -2380,13 +2792,41 @@ mod tests {
         assert!(profile.load().unwrap() == data);
 
         for path in [&profile.data_path, &profile.key_path] {
-            let mode = fs::metadata(path).unwrap().mode() & 0o777;
-            assert_eq!(mode, 0o600, "{} should be 0600", path.display());
+            #[cfg(unix)]
+            {
+                let mode = fs::metadata(path).unwrap().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{} should be 0600", path.display());
+            }
+            #[cfg(windows)]
+            {
+                let _ = path;
+            }
+        }
+        #[cfg(windows)]
+        {
+            let key = fs::read(&profile.key_path).unwrap();
+            assert!(
+                key.starts_with(DPAPI_KEY_MAGIC),
+                "the profile key must be DPAPI-protected"
+            );
         }
         let on_disk = fs::read_to_string(&profile.data_path).unwrap();
         assert!(!on_disk.contains("super-secret-password"));
         assert!(!on_disk.contains("imported-secret"));
         assert!(!on_disk.contains("rm -rf"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_rejects_unprotected_key_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = profile_at(directory.path());
+        fs::write(&profile.key_path, [7u8; KEY_LEN]).unwrap();
+        let error = profile.read_key().unwrap_err().to_string();
+        assert!(
+            error.contains("本机保护") || error.contains("DPAPI"),
+            "{error}"
+        );
     }
 
     #[test]

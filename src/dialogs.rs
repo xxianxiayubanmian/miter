@@ -290,7 +290,16 @@ pub fn connection(
     ui::field(&web, 0, "网页地址", &url);
     details.add_named(&web, "web");
     let serial = grid();
-    let device = entry(&initial.path, "/dev/ttyUSB0");
+    let device = entry(
+        &initial.path,
+        if cfg!(windows) {
+            "COM3"
+        } else if cfg!(target_os = "macos") {
+            "/dev/cu.usbserial"
+        } else {
+            "/dev/ttyUSB0"
+        },
+    );
     let baud = gtk::SpinButton::with_range(50.0, 4_000_000.0, 1.0);
     baud.set_value(f64::from(if initial.baud_rate == 0 {
         9600
@@ -463,10 +472,7 @@ pub fn connection(
                 }
                 "serial" => {
                     bookmark.path = trimmed(&device);
-                    ensure!(
-                        std::path::Path::new(&bookmark.path).is_absolute(),
-                        "请输入绝对设备路径"
-                    );
+                    protocol::validate_serial_path(&bookmark.path)?;
                     bookmark.baud_rate = baud.value_as_int() as u32;
                     bookmark.data_bits = active(&bits).parse()?;
                     bookmark.stop_bits = active(&stop).parse()?;

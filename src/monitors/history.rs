@@ -232,12 +232,27 @@ impl HistoryPane {
 
 fn local_history() -> String {
     let mut output = String::new();
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(home_dir);
+    #[cfg(not(windows))]
     let home = home_dir();
-    for path in [
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut paths = vec![
         home.join(".bash_history"),
         home.join(".zsh_history"),
         home.join(".local/share/fish/fish_history"),
-    ] {
+    ];
+    // PowerShell keeps an unformatted, one-command-per-line history file.
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        paths.push(
+            std::path::PathBuf::from(appdata)
+                .join("Microsoft/Windows/PowerShell/PSReadLine/ConsoleHost_history.txt"),
+        );
+    }
+    for path in paths {
         let Ok(bytes) = fs::read(&path) else {
             continue;
         };

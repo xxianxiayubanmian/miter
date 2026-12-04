@@ -48,6 +48,8 @@ pub(crate) struct Status {
 struct Layout {
     home: PathBuf,
     path: OsString,
+    #[cfg(target_os = "macos")]
+    app_launcher: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,7 +87,24 @@ fn layout() -> anyhow::Result<Layout> {
     Ok(Layout {
         home,
         path: std::env::var_os("PATH").unwrap_or_default(),
+        #[cfg(target_os = "macos")]
+        app_launcher: app_launcher(),
     })
+}
+
+#[cfg(target_os = "macos")]
+fn app_launcher() -> Option<PathBuf> {
+    let executable = std::env::current_exe().ok()?;
+    let macos = executable.parent()?;
+    let contents = macos.parent()?;
+    if executable.file_name()? != "miter-bin"
+        || macos.file_name()? != "MacOS"
+        || contents.file_name()? != "Contents"
+        || contents.parent()?.extension()? != "app"
+    {
+        return None;
+    }
+    Some(macos.join("Miter"))
 }
 
 impl Layout {
@@ -98,6 +117,10 @@ impl Layout {
     }
 
     fn binary_path(&self) -> PathBuf {
+        #[cfg(target_os = "macos")]
+        if let Some(launcher) = &self.app_launcher {
+            return launcher.clone();
+        }
         self.install_dir().join(COMMAND_NAME)
     }
 
@@ -109,7 +132,7 @@ impl Layout {
 fn status_with(layout: &Layout) -> anyhow::Result<Status> {
     let binary_path = layout.binary_path();
     let command_path = layout.command_path();
-    let entry = entry(&command_path, &layout.install_dir())?;
+    let entry = entry(&command_path, layout)?;
     let link_target = match &entry {
         Entry::Ours(target) | Entry::Foreign(target) => Some(target.clone()),
         Entry::Absent | Entry::File => None,
@@ -134,15 +157,18 @@ fn status_with(layout: &Layout) -> anyhow::Result<Status> {
 fn install_with(layout: &Layout, executable: &Path) -> anyhow::Result<Status> {
     let binary_path = layout.binary_path();
     let command_path = layout.command_path();
-    let install_dir = layout.install_dir();
-    reject_conflict(&command_path, &entry(&command_path, &install_dir)?)?;
+    reject_conflict(&command_path, &entry(&command_path, layout)?)?;
 
-    install_binary(layout, executable)?;
+    if binary_path.parent() == Some(layout.install_dir().as_path()) {
+        install_binary(layout, executable)?;
+    } else if !binary_path.is_file() {
+        bail!("无法找到应用包的启动程序：{}", binary_path.display());
+    }
     fs::create_dir_all(layout.bin_dir())
         .with_context(|| format!("cannot create {}", layout.bin_dir().display()))?;
     // The binary copy can take a moment; look again so a launcher created by
     // somebody else in the meantime is still never replaced.
-    let entry = entry(&command_path, &install_dir)?;
+    let entry = entry(&command_path, layout)?;
     reject_conflict(&command_path, &entry)?;
     if entry != Entry::Ours(binary_path.clone()) {
         replace_link(&binary_path, &command_path)?;
@@ -167,7 +193,7 @@ fn reject_conflict(command_path: &Path, entry: &Entry) -> anyhow::Result<()> {
 
 fn uninstall_with(layout: &Layout) -> anyhow::Result<bool> {
     let command_path = layout.command_path();
-    let entry = entry(&command_path, &layout.install_dir())?;
+    let entry = entry(&command_path, layout)?;
     let Entry::Ours(_) = entry else {
         return Ok(false);
     };
@@ -250,7 +276,7 @@ fn replace_link(target: &Path, link: &Path) -> anyhow::Result<()> {
     bail!("cannot create a temporary link in {}", directory.display());
 }
 
-fn entry(link: &Path, install_dir: &Path) -> anyhow::Result<Entry> {
+fn entry(link: &Path, layout: &Layout) -> anyhow::Result<Entry> {
     let metadata = match fs::symlink_metadata(link) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Entry::Absent),
@@ -263,7 +289,9 @@ fn entry(link: &Path, install_dir: &Path) -> anyhow::Result<Entry> {
     }
     let target =
         fs::read_link(link).with_context(|| format!("cannot read link {}", link.display()))?;
-    if target.is_absolute() && target.parent() == Some(install_dir) {
+    if target == layout.binary_path()
+        || (target.is_absolute() && target.parent() == Some(layout.install_dir().as_path()))
+    {
         Ok(Entry::Ours(target))
     } else {
         Ok(Entry::Foreign(target))
@@ -315,6 +343,8 @@ mod tests {
         Layout {
             home: home.to_path_buf(),
             path: OsString::from(path),
+            #[cfg(target_os = "macos")]
+            app_launcher: None,
         }
     }
 

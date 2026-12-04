@@ -924,10 +924,345 @@ fn endpoint_problem(endpoint: &Endpoint) -> Option<String> {
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+fn collect(endpoint: &Endpoint) -> Result<Vec<Socket>> {
+    if matches!(endpoint, Endpoint::Local) {
+        return local_sockets(endpoint);
+    }
+    let mut sockets = read_sockets(endpoint)?;
+    join_owners(endpoint, &mut sockets);
+    Ok(sockets)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn collect(endpoint: &Endpoint) -> Result<Vec<Socket>> {
     let mut sockets = read_sockets(endpoint)?;
     join_owners(endpoint, &mut sockets);
     Ok(sockets)
+}
+
+/// Local Windows uses `netstat -ano`; local macOS uses `lsof` field output and
+/// falls back to `netstat`. Remote Linux sessions keep `ss`/`netstat` + `ps`.
+#[cfg(any(windows, target_os = "macos"))]
+fn local_sockets(endpoint: &Endpoint) -> Result<Vec<Socket>> {
+    #[cfg(windows)]
+    let mut sockets = {
+        let output = exec_args(endpoint, "netstat.exe", &["-ano"], EXEC_TIMEOUT)?;
+        parse_windows_netstat(&output)
+    };
+    #[cfg(target_os = "macos")]
+    let mut sockets = local_macos_sockets(endpoint)?;
+    attach_portable_owners(&mut sockets);
+    Ok(sockets)
+}
+
+#[cfg(target_os = "macos")]
+fn local_macos_sockets(endpoint: &Endpoint) -> Result<Vec<Socket>> {
+    match exec_args(
+        endpoint,
+        "lsof",
+        &["-nP", "-i", "-F", "pcPnT"],
+        EXEC_TIMEOUT,
+    ) {
+        Ok(output) => Ok(parse_lsof_fields(&output)),
+        Err(lsof_error) => {
+            let tcp = exec_args(endpoint, "netstat", &["-anv", "-p", "tcp"], EXEC_TIMEOUT);
+            let udp = exec_args(endpoint, "netstat", &["-anv", "-p", "udp"], EXEC_TIMEOUT);
+            let mut sockets = Vec::new();
+            let mut available = false;
+            if let Ok(output) = tcp {
+                available = true;
+                sockets.extend(parse_macos_netstat(&output));
+            }
+            if let Ok(output) = udp {
+                available = true;
+                sockets.extend(parse_macos_netstat(&output));
+            }
+            if available {
+                Ok(sockets)
+            } else {
+                Err(anyhow::anyhow!(
+                    "无法读取套接字（lsof：{}）；netstat 也不可用。",
+                    command_error(&lsof_error.to_string())
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn attach_portable_owners(sockets: &mut [Socket]) {
+    use std::sync::{LazyLock, Mutex};
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind, Users};
+
+    struct Book {
+        system: System,
+        users: Users,
+    }
+
+    static BOOK: LazyLock<Mutex<Book>> = LazyLock::new(|| {
+        Mutex::new(Book {
+            system: System::new(),
+            users: Users::new_with_refreshed_list(),
+        })
+    });
+
+    let Ok(mut book) = BOOK.lock() else {
+        return;
+    };
+    let Book { system, users } = &mut *book;
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_user(UpdateKind::OnlyIfNotSet),
+    );
+    let owners: HashMap<u32, (String, String)> = system
+        .processes()
+        .iter()
+        .map(|(pid, process)| {
+            let user = process
+                .user_id()
+                .and_then(|uid| users.get_user_by_id(uid))
+                .map(|user| user.name().to_string())
+                .unwrap_or_default();
+            (
+                pid.as_u32(),
+                (process.name().to_string_lossy().into_owned(), user),
+            )
+        })
+        .collect();
+
+    for socket in sockets.iter_mut() {
+        for proc in &mut socket.procs {
+            let Ok(pid) = proc.pid.parse::<u32>() else {
+                continue;
+            };
+            let Some((name, user)) = owners.get(&pid) else {
+                continue;
+            };
+            if proc.name.is_empty() {
+                proc.name = name.clone();
+            }
+            if proc.owner.is_empty() {
+                proc.owner = user.clone();
+            }
+        }
+        socket.rebuild_search();
+    }
+}
+
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn parse_windows_netstat(source: &str) -> Vec<Socket> {
+    let mut sockets = Vec::new();
+    for line in source.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(proto), Some(local), Some(peer)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let proto = if proto.eq_ignore_ascii_case("tcp") {
+            "TCP"
+        } else if proto.eq_ignore_ascii_case("udp") {
+            "UDP"
+        } else {
+            continue;
+        };
+        let rest: Vec<&str> = parts.collect();
+        let (raw_state, pid) = if proto == "TCP" {
+            if rest.len() < 2 {
+                continue;
+            }
+            (rest[0], rest[1])
+        } else {
+            let Some(pid) = rest.last() else {
+                continue;
+            };
+            ("UNCONN", *pid)
+        };
+        if pid.is_empty() || !pid.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let state = normalize_socket_state(raw_state);
+        let procs = vec![Proc {
+            pid: pid.to_string(),
+            name: String::new(),
+            fd: String::new(),
+            owner: String::new(),
+        }];
+        sockets.push(Socket::new(
+            proto.to_string(),
+            state,
+            local.to_string(),
+            peer.to_string(),
+            procs,
+        ));
+    }
+    sockets
+}
+
+/// Parse `lsof -nP -i -F pcPnT` field output. Each file descriptor starts a
+/// record; the pid and command are inherited from the enclosing `p`/`c` lines.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn parse_lsof_fields(source: &str) -> Vec<Socket> {
+    let mut sockets = Vec::new();
+    let mut pid = String::new();
+    let mut command = String::new();
+    let mut fd = String::new();
+    let mut proto = String::new();
+    let mut name = String::new();
+    let mut state = String::new();
+
+    fn flush(
+        sockets: &mut Vec<Socket>,
+        pid: &str,
+        command: &str,
+        fd: &str,
+        proto: &str,
+        name: &str,
+        state: &str,
+    ) {
+        if pid.is_empty() || name.is_empty() {
+            return;
+        }
+        let proto = proto.to_ascii_uppercase();
+        let proto = if proto.starts_with("TCP") {
+            "TCP"
+        } else if proto.starts_with("UDP") {
+            "UDP"
+        } else {
+            return;
+        };
+        let (local, peer) = match name.split_once("->") {
+            Some((local, peer)) => (local.trim(), peer.trim()),
+            None => (name.trim(), "*:*"),
+        };
+        let state = if state.is_empty() {
+            if proto == "UDP" { "UNCONN" } else { "" }
+        } else {
+            state
+        };
+        let procs = vec![Proc {
+            pid: pid.to_string(),
+            name: command.to_string(),
+            fd: fd.to_string(),
+            owner: String::new(),
+        }];
+        sockets.push(Socket::new(
+            proto.to_string(),
+            state.to_string(),
+            local.to_string(),
+            peer.to_string(),
+            procs,
+        ));
+    }
+
+    for line in source.lines() {
+        let line = line.trim_end_matches('\r');
+        let mut chars = line.chars();
+        let Some(tag) = chars.next() else {
+            continue;
+        };
+        let value = &line[tag.len_utf8()..];
+        match tag {
+            'p' => {
+                flush(&mut sockets, &pid, &command, &fd, &proto, &name, &state);
+                pid = value.to_string();
+                command.clear();
+                fd.clear();
+                proto.clear();
+                name.clear();
+                state.clear();
+            }
+            'f' => {
+                flush(&mut sockets, &pid, &command, &fd, &proto, &name, &state);
+                fd = value.to_string();
+                proto.clear();
+                name.clear();
+                state.clear();
+            }
+            'c' => command = value.to_string(),
+            'P' => proto = value.to_string(),
+            'n' => name = value.to_string(),
+            'T' => {
+                if let Some(state_text) = value.strip_prefix("ST=") {
+                    state = normalize_socket_state(state_text);
+                }
+            }
+            _ => {}
+        }
+    }
+    flush(&mut sockets, &pid, &command, &fd, &proto, &name, &state);
+    sockets
+}
+
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn parse_macos_netstat(source: &str) -> Vec<Socket> {
+    let mut sockets = Vec::new();
+    for line in source.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 5 {
+            continue;
+        }
+        let proto = parts[0].to_ascii_lowercase();
+        let proto = if proto.starts_with("tcp") {
+            "TCP"
+        } else if proto.starts_with("udp") {
+            "UDP"
+        } else {
+            continue;
+        };
+        let raw_state = parts.get(5).copied().unwrap_or("");
+        let state = if raw_state.is_empty() && proto == "UDP" {
+            "UNCONN".to_string()
+        } else {
+            normalize_socket_state(raw_state)
+        };
+        sockets.push(Socket::new(
+            proto.to_string(),
+            state,
+            macos_netstat_address(parts[3]),
+            macos_netstat_address(parts[4]),
+            Vec::new(),
+        ));
+    }
+    sockets
+}
+
+/// BSD `netstat` renders `host.port`; normalize to the `host:port` shape the
+/// rest of the pane already displays.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn macos_netstat_address(value: &str) -> String {
+    if value == "*.*" {
+        return "*:*".to_string();
+    }
+    if let Some(index) = value.rfind('.') {
+        let port = &value[index + 1..];
+        if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) {
+            return format!("{}:{}", &value[..index], port);
+        }
+    }
+    value.to_string()
+}
+
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn normalize_socket_state(state: &str) -> String {
+    let upper = state.trim().to_ascii_uppercase();
+    match upper.as_str() {
+        "LISTEN" | "LISTENING" => "LISTEN",
+        "ESTAB" | "ESTABLISHED" => "ESTAB",
+        "SYN_SENT" | "SYN-SENT" => "SYN-SENT",
+        "SYN_RECV" | "SYN_RECEIVED" | "SYN-RECV" => "SYN-RECV",
+        "TIME_WAIT" | "TIME-WAIT" => "TIME-WAIT",
+        "CLOSE_WAIT" | "CLOSE-WAIT" => "CLOSE-WAIT",
+        "FIN_WAIT_1" | "FIN-WAIT-1" => "FIN-WAIT-1",
+        "FIN_WAIT_2" | "FIN-WAIT-2" => "FIN-WAIT-2",
+        "LAST_ACK" | "LAST-ACK" => "LAST-ACK",
+        "CLOSING" => "CLOSING",
+        "CLOSED" | "CLOSE" => "CLOSE",
+        "UNCONN" | "UNCONNECTED" | "UNBOUND" => "UNCONN",
+        _ => return upper,
+    }
+    .to_string()
 }
 
 fn read_sockets(endpoint: &Endpoint) -> Result<Vec<Socket>> {
@@ -1591,5 +1926,87 @@ mod tests {
         assert_eq!(socket("ESTAB").state_phrase(), "已连接");
         assert_eq!(socket("UNCONN").state_text(), "未连接");
         assert_eq!(socket("").state_text(), "未知");
+    }
+
+    #[test]
+    fn parses_windows_netstat_rows() {
+        let source = concat!(
+            "\r\n",
+            "活动连接\r\n",
+            "\r\n",
+            "  协议  本地地址          外部地址        状态           PID\r\n",
+            "  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       900\r\n",
+            "  TCP    127.0.0.1:5354         127.0.0.1:5355         ESTABLISHED     4242\r\n",
+            "  UDP    0.0.0.0:500            *:*                                    777\r\n",
+        );
+        let sockets = parse_windows_netstat(source);
+        assert_eq!(sockets.len(), 3);
+        assert_eq!(sockets[0].proto, "TCP");
+        assert_eq!(sockets[0].state, "LISTEN");
+        assert_eq!(sockets[0].local, "0.0.0.0:135");
+        assert_eq!(sockets[0].peer, "0.0.0.0:0");
+        assert_eq!(sockets[0].procs[0].pid, "900");
+        assert_eq!(sockets[1].state, "ESTAB");
+        assert_eq!(sockets[1].procs[0].pid, "4242");
+        assert_eq!(sockets[2].proto, "UDP");
+        assert_eq!(sockets[2].state, "UNCONN");
+        assert_eq!(sockets[2].procs[0].pid, "777");
+    }
+
+    #[test]
+    fn parses_lsof_field_output() {
+        let source = concat!(
+            "p528\n",
+            "crapportd\n",
+            "f4\n",
+            "PTCP\n",
+            "n*:49152\n",
+            "TST=LISTEN\n",
+            "p900\n",
+            "cLeagueClient\n",
+            "f22\n",
+            "PTCP\n",
+            "n192.168.1.9:49812->142.250.72.14:443\n",
+            "TST=ESTABLISHED\n",
+            "f23\n",
+            "PUDP\n",
+            "n*:5353\n",
+            "TST=UNCONN\n",
+        );
+        let sockets = parse_lsof_fields(source);
+        assert_eq!(sockets.len(), 3);
+        assert_eq!(sockets[0].proto, "TCP");
+        assert_eq!(sockets[0].state, "LISTEN");
+        assert_eq!(sockets[0].local, "*:49152");
+        assert_eq!(sockets[0].peer, "*:*");
+        assert_eq!(sockets[0].procs[0].pid, "528");
+        assert_eq!(sockets[0].procs[0].name, "rapportd");
+        assert_eq!(sockets[0].procs[0].fd, "4");
+        assert_eq!(sockets[1].state, "ESTAB");
+        assert_eq!(sockets[1].local, "192.168.1.9:49812");
+        assert_eq!(sockets[1].peer, "142.250.72.14:443");
+        assert_eq!(sockets[2].proto, "UDP");
+        assert_eq!(sockets[2].state, "UNCONN");
+    }
+
+    #[test]
+    fn parses_macos_netstat_addresses() {
+        let source = concat!(
+            "Active Internet connections (including servers)\n",
+            "Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)\n",
+            "tcp4       0      0  127.0.0.1.5432         *.*                    LISTEN\n",
+            "tcp6       0      0  ::1.8080               fe80::1%lo0.50123      ESTABLISHED\n",
+            "udp4       0      0  192.168.1.5.5353       *.*\n",
+        );
+        let sockets = parse_macos_netstat(source);
+        assert_eq!(sockets.len(), 3);
+        assert_eq!(sockets[0].proto, "TCP");
+        assert_eq!(sockets[0].local, "127.0.0.1:5432");
+        assert_eq!(sockets[0].peer, "*:*");
+        assert_eq!(sockets[0].state, "LISTEN");
+        assert_eq!(sockets[1].state, "ESTAB");
+        assert_eq!(sockets[1].local, "::1:8080");
+        assert_eq!(sockets[2].proto, "UDP");
+        assert_eq!(sockets[2].state, "UNCONN");
     }
 }

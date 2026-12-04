@@ -21,29 +21,42 @@
 
 use crate::model::{Bookmark, WorkspaceData};
 use anyhow::{Context, Result, anyhow, bail, ensure};
+#[cfg(unix)]
+use libc::{POLLIN, POLLNVAL, POLLOUT, pollfd as PollFd};
 use openssl::ssl::{ErrorCode, SslConnector, SslMethod, SslOptions, SslStream};
+#[cfg(windows)]
+use std::os::windows::io::AsRawSocket;
+#[cfg(unix)]
 use std::{
     ffi::OsString,
-    fmt,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{
             ffi::OsStrExt,
             fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+            net::UnixStream,
         },
     },
     path::Path,
+};
+use std::{
+    fmt,
+    io::{self, Read, Write},
+    net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 use url::{Host, Url};
+#[cfg(windows)]
+use windows_sys::Win32::Networking::WinSock::{
+    POLLIN, POLLNVAL, POLLOUT, WSAGetLastError, WSAPOLLFD as PollFd, WSAPoll,
+};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Environment variable read by the `--proxy-connect` helper.
+#[cfg(unix)]
 pub const CONFIG_ENV: &str = "MISAKI_PROXY_CONFIG";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -282,6 +295,7 @@ pub fn resolve(bookmark: &Bookmark, settings: &WorkspaceData) -> Result<Option<P
 }
 
 /// Write the private session description used by the helper.
+#[cfg(unix)]
 pub(crate) fn write_session_config(proxy: &Proxy, path: &Path) -> Result<()> {
     let mut data = Zeroizing::new(Vec::new());
     data.extend_from_slice(b"misaki-proxy-v1\n");
@@ -313,6 +327,7 @@ pub(crate) fn write_session_config(proxy: &Proxy, path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn push_config_line(data: &mut Vec<u8>, value: &str) -> Result<()> {
     if value.as_bytes().iter().any(|byte| *byte == b'\n') {
         bail!("代理配置包含换行");
@@ -323,6 +338,7 @@ fn push_config_line(data: &mut Vec<u8>, value: &str) -> Result<()> {
 }
 
 /// Write a 0700 wrapper that points the helper at its private config file.
+#[cfg(unix)]
 pub(crate) fn write_command_wrapper(config: &Path, path: &Path) -> Result<()> {
     let exe = std::env::current_exe().context("无法定位当前程序以生成代理助手")?;
     let mut script = Vec::with_capacity(
@@ -350,6 +366,7 @@ pub(crate) fn write_command_wrapper(config: &Path, path: &Path) -> Result<()> {
 }
 
 /// The OpenSSH `ProxyCommand` value for this wrapper.
+#[cfg(unix)]
 pub(crate) fn ssh_command(wrapper: &Path) -> String {
     let text = wrapper.to_string_lossy();
     format!("{} '%h' %p", crate::transport::shell_quote(&text))
@@ -359,6 +376,7 @@ pub(crate) fn ssh_command(wrapper: &Path) -> String {
 ///
 /// The proxy specification is read from the private session file named by
 /// [`CONFIG_ENV`]; it is never accepted from argv.
+#[cfg(unix)]
 pub fn helper(args: &[OsString]) -> Result<()> {
     ensure!(args.len() == 2, "代理助手参数无效");
     let host = args[0]
@@ -384,6 +402,7 @@ pub fn helper(args: &[OsString]) -> Result<()> {
     relay(tunnel, input, output)
 }
 
+#[cfg(unix)]
 fn read_session_config(path: &Path) -> Result<Proxy> {
     let metadata = fs::symlink_metadata(path).context("无法读取代理会话配置")?;
     ensure!(metadata.file_type().is_file(), "代理会话配置不是普通文件");
@@ -404,6 +423,7 @@ fn read_session_config(path: &Path) -> Result<Proxy> {
     parse_session_config(&text)
 }
 
+#[cfg(unix)]
 fn parse_session_config(text: &str) -> Result<Proxy> {
     let mut parts = text.split('\n');
     ensure!(
@@ -1117,8 +1137,7 @@ fn relay(
     mut output: impl Write,
 ) -> Result<()> {
     tunnel.set_nonblocking().context("无法配置代理隧道")?;
-    let tunnel_fd = tunnel.tcp().as_raw_fd();
-    let (mut notify_read, notify_write) = notify_pipe()?;
+    let (mut notify_read, notify_write) = notify_pair()?;
     let (sender, receiver) = mpsc::sync_channel(32);
 
     thread::spawn(move || {
@@ -1235,39 +1254,30 @@ fn relay(
             continue;
         }
 
-        let mut tunnel_events = libc::POLLIN;
+        let mut tunnel_events = POLLIN;
         if (!pending.is_empty() && !tunnel.write_wants_read()) || tunnel.read_wants_write() {
-            tunnel_events |= libc::POLLOUT;
+            tunnel_events |= POLLOUT;
         }
         let mut descriptors = [
-            libc::pollfd {
-                fd: if stdin_done {
-                    -1
-                } else {
-                    notify_read.as_raw_fd()
-                },
-                events: if pending.len() >= RELAY_PENDING_LIMIT {
-                    0
-                } else {
-                    libc::POLLIN
-                },
+            PollFd {
+                fd: socket_handle(&notify_read),
+                events: POLLIN,
                 revents: 0,
             },
-            libc::pollfd {
-                fd: tunnel_fd,
+            PollFd {
+                fd: socket_handle(tunnel.tcp()),
                 events: tunnel_events,
                 revents: 0,
             },
         ];
-        // SAFETY: descriptors points at two initialized pollfd values.
+        // Syscalls on Windows cannot ignore an invalid socket like poll(-1).
+        let first = usize::from(stdin_done || pending.len() >= RELAY_PENDING_LIMIT);
         let timeout = drain_deadline.map_or(-1, |deadline| {
             deadline
                 .saturating_duration_since(Instant::now())
                 .as_millis() as i32
         });
-        let ready = unsafe { libc::poll(descriptors.as_mut_ptr(), 2, timeout) };
-        if ready < 0 {
-            let error = io::Error::last_os_error();
+        if let Err(error) = poll_sockets(&mut descriptors[first..], timeout) {
             if error.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
@@ -1284,22 +1294,63 @@ fn relay(
                 }
             }
         }
-        if descriptors[1].revents & libc::POLLNVAL != 0 {
+        if descriptors[1].revents & POLLNVAL != 0 {
             return Err(anyhow!("代理隧道已失效"));
         }
     }
 }
 
-fn notify_pipe() -> io::Result<(File, File)> {
-    let mut descriptors = [0i32; 2];
-    // SAFETY: descriptors points at two integers.
-    if unsafe { libc::pipe2(descriptors.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: pipe2 returned two newly owned descriptors.
-    let read = unsafe { File::from_raw_fd(descriptors[0]) };
-    let write = unsafe { File::from_raw_fd(descriptors[1]) };
+#[cfg(unix)]
+fn notify_pair() -> io::Result<(UnixStream, UnixStream)> {
+    let (read, write) = UnixStream::pair()?;
+    read.set_nonblocking(true)?;
+    write.set_nonblocking(true)?;
     Ok((read, write))
+}
+
+#[cfg(windows)]
+fn notify_pair() -> io::Result<(TcpStream, TcpStream)> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let write = TcpStream::connect(listener.local_addr()?)?;
+    let own_address = write.local_addr()?;
+    for _ in 0..LOCAL_FORWARD_MAX_ACCEPTS {
+        let (read, address) = listener.accept()?;
+        if address == own_address {
+            read.set_nonblocking(true)?;
+            write.set_nonblocking(true)?;
+            write.set_nodelay(true)?;
+            return Ok((read, write));
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        "proxy wakeup connection rejected",
+    ))
+}
+
+#[cfg(unix)]
+fn socket_handle(socket: &impl AsRawFd) -> std::os::fd::RawFd {
+    socket.as_raw_fd()
+}
+
+#[cfg(windows)]
+fn socket_handle(socket: &impl AsRawSocket) -> windows_sys::Win32::Networking::WinSock::SOCKET {
+    socket.as_raw_socket() as _
+}
+
+fn poll_sockets(descriptors: &mut [PollFd], timeout: i32) -> io::Result<()> {
+    // SAFETY: the descriptor array remains live and borrowed for the syscall.
+    #[cfg(unix)]
+    let result = unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as _, timeout) };
+    #[cfg(windows)]
+    let result = unsafe { WSAPoll(descriptors.as_mut_ptr(), descriptors.len() as _, timeout) };
+    if result >= 0 {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    return Err(io::Error::last_os_error());
+    #[cfg(windows)]
+    return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
 }
 
 #[cfg(test)]
@@ -1840,6 +1891,7 @@ mod tests {
         assert_eq!(&reply, b"tls");
     }
 
+    #[cfg(unix)]
     #[test]
     fn session_config_round_trips_without_echoing_credentials() {
         let directory = tempfile::tempdir().unwrap();

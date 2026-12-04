@@ -169,6 +169,9 @@ struct Sample {
     cpu: Option<CpuCounters>,
     cores: Vec<CpuCounters>,
     nets: HashMap<String, (u64, u64)>,
+    /// Filled by the sysinfo collector; `None` keeps the `/proc` counter path.
+    cpu_usage: Option<f64>,
+    core_usage: Vec<f64>,
 }
 
 #[derive(Debug, Default)]
@@ -481,16 +484,15 @@ impl MetricsPane {
         let weak = Rc::downgrade(self);
         ui::background_work(
             move || -> ui::TaskResult<(Option<Snapshot>, Snapshot)> {
-                let output = exec(&endpoint, SNAPSHOT_CMD, EXEC_TIMEOUT)?;
-                let first = parse_snapshot(&output);
+                let first = collect_snapshot(&endpoint)?;
                 if !need_baseline {
                     return Ok((None, first));
                 }
                 // CPU and interface rates are deltas; without a baseline the
                 // first view would be empty. Sample again after a short gap.
                 std::thread::sleep(std::time::Duration::from_millis(300));
-                let output = exec(&endpoint, SNAPSHOT_CMD, EXEC_TIMEOUT)?;
-                Ok((Some(first), parse_snapshot(&output)))
+                let second = collect_snapshot(&endpoint)?;
+                Ok((Some(first), second))
             },
             move |result| {
                 let Some(pane) = weak.upgrade() else {
@@ -544,14 +546,20 @@ impl MetricsPane {
         } = snapshot;
 
         let first_sample = self.previous.borrow().is_none();
-        let cpu_present = sample.cpu.is_some();
+        let cpu_present = sample.cpu.is_some() || sample.cpu_usage.is_some();
         let (cpu_usage, core_usage, net_views) = {
             let previous = self.previous.borrow();
             let prev = previous.as_ref();
             let elapsed = elapsed_seconds(prev.and_then(|s| s.at_ns), sample.at_ns);
-            let cpu_usage = cpu_usage(prev.and_then(|s| s.cpu), sample.cpu);
-            let previous_cores = prev.map(|s| s.cores.as_slice()).unwrap_or(&[]);
-            let core_usage = per_core_usage(previous_cores, &sample.cores);
+            let cpu_usage = sample
+                .cpu_usage
+                .or_else(|| cpu_usage(prev.and_then(|s| s.cpu), sample.cpu));
+            let core_usage = if sample.core_usage.is_empty() {
+                let previous_cores = prev.map(|s| s.cores.as_slice()).unwrap_or(&[]);
+                per_core_usage(previous_cores, &sample.cores)
+            } else {
+                sample.core_usage.iter().map(|value| Some(*value)).collect()
+            };
 
             let mut views = Vec::new();
             for iface in interfaces
@@ -1281,6 +1289,189 @@ fn restore_scroll(scrolled: &gtk::ScrolledWindow, position: f64) {
 // Snapshot parsing
 // ---------------------------------------------------------------------------
 
+#[cfg(any(windows, target_os = "macos"))]
+fn collect_snapshot(endpoint: &Endpoint) -> anyhow::Result<Snapshot> {
+    if matches!(endpoint, Endpoint::Local) {
+        return local_snapshot(endpoint);
+    }
+    let output = exec(endpoint, SNAPSHOT_CMD, EXEC_TIMEOUT)?;
+    Ok(parse_snapshot(&output))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn collect_snapshot(endpoint: &Endpoint) -> anyhow::Result<Snapshot> {
+    let output = exec(endpoint, SNAPSHOT_CMD, EXEC_TIMEOUT)?;
+    Ok(parse_snapshot(&output))
+}
+
+/// Local Windows and macOS have no Linux `/proc`, so one snapshot comes from
+/// sysinfo plus the optional `nvidia-smi` argv. Counters stay cumulative in a
+/// persistent state object, which keeps the rate math in `apply` unchanged.
+#[cfg(any(windows, target_os = "macos"))]
+fn local_snapshot(endpoint: &Endpoint) -> anyhow::Result<Snapshot> {
+    use std::sync::{LazyLock, Mutex};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use sysinfo::{CpuRefreshKind, MemoryRefreshKind, Networks, RefreshKind, System};
+
+    use crate::transport::exec_args;
+
+    struct State {
+        system: System,
+        networks: Networks,
+    }
+
+    static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
+        Mutex::new(State {
+            system: System::new_with_specifics(
+                RefreshKind::nothing()
+                    .with_cpu(CpuRefreshKind::everything())
+                    .with_memory(MemoryRefreshKind::everything()),
+            ),
+            networks: Networks::new_with_refreshed_list(),
+        })
+    });
+
+    let at_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| elapsed.as_nanos() as u64);
+    let mut state = STATE
+        .lock()
+        .map_err(|_| anyhow::anyhow!("系统采样状态不可用"))?;
+    let State { system, networks } = &mut *state;
+    system.refresh_cpu_usage();
+    system.refresh_memory();
+    networks.refresh(true);
+
+    let nproc = system.cpus().len();
+    let cpu_model = system
+        .cpus()
+        .first()
+        .map(|cpu| cpu.brand().trim().to_string())
+        .filter(|brand| !brand.is_empty());
+    let cores: Vec<CpuCounters> = system
+        .cpus()
+        .iter()
+        .map(|_| CpuCounters::default())
+        .collect();
+    let core_usage: Vec<f64> = system
+        .cpus()
+        .iter()
+        .map(|cpu| f64::from(cpu.cpu_usage()))
+        .collect();
+    let cpu_usage = Some(f64::from(system.global_cpu_usage()));
+
+    let mut interfaces = Vec::new();
+    for (name, data) in networks.iter() {
+        if !portable_interface_visible(name) {
+            continue;
+        }
+        interfaces.push(NetIface {
+            name: name.clone(),
+            rx_bytes: data.total_received(),
+            tx_bytes: data.total_transmitted(),
+        });
+    }
+    interfaces.sort_by(|left, right| left.name.cmp(&right.name));
+    let nets = interfaces
+        .iter()
+        .map(|iface| (iface.name.clone(), (iface.rx_bytes, iface.tx_bytes)))
+        .collect();
+
+    let memory = {
+        let total = system.total_memory();
+        if total == 0 {
+            None
+        } else {
+            let swap_total = system.total_swap();
+            Some(MemInfo {
+                total,
+                available: system.available_memory().min(total),
+                swap_total,
+                swap_free: swap_total.saturating_sub(system.used_swap()),
+            })
+        }
+    };
+
+    let load = System::load_average();
+    let distro = System::long_os_version()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            let text = format!(
+                "{} {}",
+                System::name().unwrap_or_default(),
+                System::os_version().unwrap_or_default()
+            )
+            .trim()
+            .to_string();
+            (!text.is_empty()).then_some(text)
+        })
+        .unwrap_or_default();
+
+    let mut gpus = Vec::new();
+    if let Ok(output) = exec_args(
+        endpoint,
+        "nvidia-smi",
+        &[
+            "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+            "--format=csv,noheader,nounits",
+        ],
+        EXEC_TIMEOUT,
+    ) {
+        gpus = parse_nvidia(&output.lines().collect::<Vec<_>>());
+    }
+
+    Ok(Snapshot {
+        sample: Sample {
+            at_ns,
+            cpu: None,
+            cores,
+            nets,
+            cpu_usage,
+            core_usage,
+        },
+        host: HostInfo {
+            hostname: System::host_name().unwrap_or_default(),
+            kernel: System::kernel_version().unwrap_or_default(),
+            arch: System::cpu_arch(),
+            distro,
+            uptime: Some(System::uptime()),
+        },
+        cpu_model,
+        nproc: (nproc > 0).then_some(nproc as u64),
+        load: Some(LoadAvg {
+            one: load.one,
+            five: load.five,
+            fifteen: load.fifteen,
+        }),
+        memory,
+        gpus,
+        links: HashMap::new(),
+        interfaces,
+    })
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn portable_interface_visible(name: &str) -> bool {
+    if matches!(name, "lo" | "lo0") {
+        return false;
+    }
+    const VIRTUAL_PREFIXES: [&str; 9] = [
+        "utun",
+        "awdl",
+        "llw",
+        "bridge",
+        "vEthernet",
+        "Loopback",
+        "Teredo",
+        "isatap",
+        "vmnet",
+    ];
+    !VIRTUAL_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
 fn parse_snapshot(source: &str) -> Snapshot {
     let sections = split_sections(source);
     let host_lines = lines(&sections, "HOST");
@@ -1335,6 +1526,8 @@ fn parse_snapshot(source: &str) -> Snapshot {
             cpu,
             cores,
             nets,
+            cpu_usage: None,
+            core_usage: Vec::new(),
         },
         host: HostInfo {
             hostname,
