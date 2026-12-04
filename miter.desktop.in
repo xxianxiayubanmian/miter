@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Miter
+GenericName=Terminal and SFTP Client
+Comment=Native Rust terminal, SSH, SFTP and server workspace
+Exec="@MITER_BINARY@"
+Icon=miter
+Terminal=false
+Categories=System;TerminalEmulator;
+StartupWMClass=miter
+Keywords=terminal;ssh;sftp;ftp;servers;
