@@ -838,6 +838,17 @@ dialog.misaki button.segmented-btn.active label { color: @text; font-weight: 500
   background: @sidebar-bg;
   border-right: 1px solid alpha(@line, 0.45);
 }
+.misaki .wallpaper .settings-view,
+.misaki .wallpaper .settings-main,
+.misaki .wallpaper .settings-top-strip { background: transparent; }
+.misaki .wallpaper .settings-nav {
+  background: alpha(@sidebar-bg, 0.72);
+  border-right-color: alpha(@text, 0.10);
+}
+.misaki .wallpaper .settings-card {
+  background: alpha(@panel, 0.70);
+  border-color: alpha(@text, 0.12);
+}
 .misaki button.settings-back {
   min-height: 34px;
   padding: 5px 12px;

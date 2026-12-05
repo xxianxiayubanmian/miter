@@ -4,6 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches: [build/native-packages, build/native-packages-macos, build/native-packages-windows]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
 
 permissions:
   contents: read
@@ -26,23 +27,81 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y --no-install-recommends libgtk-3-dev libvte-2.91-dev libssl-dev libsqlite3-dev dpkg-dev desktop-file-utils xvfb xauth dbus
-          rustup toolchain install 1.98.1 --profile minimal
+          rustup toolchain install stable --profile minimal
       - name: Build and verify Debian package
         run: |
-          cargo +1.98.1 test --locked --bin miter -- file_backend::tests proxy::tests monitors::
-          cargo +1.98.1 build --locked --release --bin miter
+          cargo +stable test --locked --bin miter -- ui::tests file_backend::tests proxy::tests monitors::
+          cargo +stable build --locked --release --bin miter
           version=$(target/release/miter --version)
           version=${version#Miter }
-          packaging/linux/package.sh deb --binary target/release/miter --output-dir dist/ubuntu24.04 --version "$version"
+          bash packaging/linux/package.sh deb --binary target/release/miter --output-dir dist/ubuntu24.04 --version "$version"
           package="dist/ubuntu24.04/miter_${version}_amd64.deb"
           dpkg-deb --info "$package"
           dpkg-deb --extract "$package" "$RUNNER_TEMP/miter-package"
           desktop-file-validate "$RUNNER_TEMP/miter-package/usr/share/applications/miter.desktop"
-          xvfb-run -a dbus-run-session -- packaging/smoke-unix.sh "$RUNNER_TEMP/miter-package/usr/bin/miter" "$version"
+          xvfb-run -a dbus-run-session -- bash packaging/smoke-unix.sh "$RUNNER_TEMP/miter-package/usr/bin/miter" "$version"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: miter-ubuntu24.04-x64
           path: dist/ubuntu24.04/*.deb
+          if-no-files-found: error
+          retention-days: 7
+
+  arch:
+    if: github.ref_name != 'build/native-packages-macos' && github.ref_name != 'build/native-packages-windows'
+    name: Arch Linux x64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build, install and smoke-test Arch Linux package
+        run: |
+          docker run --rm \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -w /work \
+            archlinux:latest \
+            bash -euxo pipefail -c '
+              pacman -Syu --noconfirm --needed \
+                base-devel rust pkgconf gtk3 vte3 openssl sqlite librsvg \
+                adwaita-icon-theme hicolor-icon-theme gsettings-desktop-schemas \
+                desktop-file-utils xorg-server-xvfb xorg-xauth dbus \
+                openssh curl xdg-utils zstd libarchive
+              dbus-uuidgen --ensure=/etc/machine-id
+              mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
+              groupadd -g "$HOST_GID" -o builder
+              useradd -m -u "$HOST_UID" -g "$HOST_GID" -o builder
+              su builder -c "
+                set -euo pipefail
+                cargo test --locked --bin miter -- ui::tests file_backend::tests proxy::tests monitors:: path_command::tests
+                cargo build --locked --release --bin miter
+                version=\$(target/release/miter --version)
+                version=\${version#Miter }
+                bash packaging/linux/package.sh arch --binary target/release/miter --output-dir dist/archlinux --version \"\$version\"
+              "
+              version=$(target/release/miter --version)
+              version=${version#Miter }
+              pacman -U --noconfirm "dist/archlinux/miter-${version}-1-x86_64.pkg.tar.zst"
+              desktop-file-validate /usr/share/applications/miter.desktop
+              su builder -c "
+                set -euo pipefail
+                Xvfb :99 -screen 0 1280x800x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
+                xvfb_pid=\$!
+                trap \"kill \$xvfb_pid 2>/dev/null || true\" EXIT
+                for _ in {1..50}; do
+                  [ -S /tmp/.X11-unix/X99 ] && break
+                  sleep 0.1
+                done
+                DISPLAY=:99 dbus-run-session -- bash packaging/smoke-unix.sh /usr/bin/miter \"$version\"
+              "
+            '
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: miter-archlinux-x64
+          path: dist/archlinux/*.pkg.tar.zst
           if-no-files-found: error
           retention-days: 7
 
@@ -62,7 +121,7 @@ jobs:
         run: |
           test "$(uname -m)" = arm64
           brew install pkgconf gtk+3 vte3 openssl@3 sqlite librsvg adwaita-icon-theme hicolor-icon-theme gsettings-desktop-schemas
-          rustup toolchain install 1.98.1 --profile minimal
+          rustup toolchain install stable --profile minimal
           for formula in gtk+3 vte3 openssl@3 sqlite; do
             prefixes="${prefixes:+$prefixes:}$(brew --prefix "$formula")/lib/pkgconfig"
           done
@@ -72,16 +131,16 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: '15.0'
           RUSTFLAGS: '-C link-arg=-Wl,-headerpad_max_install_names'
         run: |
-          cargo +1.98.1 test --locked --bin miter -- file_backend::tests proxy::tests monitors:: path_command::tests
-          cargo +1.98.1 build --locked --release --bin miter
+          cargo +stable test --locked --bin miter -- ui::tests file_backend::tests proxy::tests monitors:: path_command::tests
+          cargo +stable build --locked --release --bin miter
           version=$(target/release/miter --version)
           version=${version#Miter }
-          packaging/macos/build-app.sh --binary target/release/miter --output-dir dist/macos --min-macos 15.0 --version "$version"
+          bash packaging/macos/build-app.sh --binary target/release/miter --output-dir dist/macos --min-macos 15.0 --version "$version"
           mountpoint="$RUNNER_TEMP/Miter disk image"
           mkdir -p "$mountpoint"
           hdiutil attach "dist/macos/Miter-$version-arm64.dmg" -readonly -nobrowse -mountpoint "$mountpoint"
           trap 'hdiutil detach "$mountpoint"' EXIT
-          packaging/smoke-unix.sh "$mountpoint/Miter.app/Contents/MacOS/Miter" "$version"
+          bash packaging/smoke-unix.sh "$mountpoint/Miter.app/Contents/MacOS/Miter" "$version"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: miter-macos-arm64
@@ -124,9 +183,9 @@ jobs:
           export MITER_WEBVIEW2_LOADER="$(cygpath -u "$loader_dir")/x64/WebView2Loader.dll"
           test -f "$MITER_WEBVIEW2_LOADER"
           export PATH="$(dirname "$MITER_WEBVIEW2_LOADER"):$PATH"
-          cargo test --locked --bin miter -- terminal::tests transport::tests file_backend::tests profile::tests monitors:: path_command::tests wallpaper::tests
+          cargo test --locked --bin miter -- ui::tests windows_typography::tests terminal::tests transport::tests file_backend::tests profile::tests monitors:: path_command::tests wallpaper::tests
           version=$(target/release/miter.exe --version | tr -d '\r')
-          packaging/windows/package.sh target/release/miter.exe dist/windows "${version#Miter }"
+          bash packaging/windows/package.sh target/release/miter.exe dist/windows "${version#Miter }"
       - name: Smoke-test extracted Windows package
         shell: pwsh
         run: |
@@ -139,3 +198,59 @@ jobs:
           path: dist/windows/*.zip
           if-no-files-found: error
           retention-days: 7
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    name: Publish GitHub Release
+    needs: [ubuntu, arch, macos, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: artifacts
+      - name: Verify artifacts and publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+          mkdir -p release-assets
+          cp "artifacts/miter-archlinux-x64/miter-${version}-1-x86_64.pkg.tar.zst" release-assets/
+          cp "artifacts/miter-ubuntu24.04-x64/miter_${version}_amd64.deb" release-assets/
+          cp "artifacts/miter-macos-arm64/Miter-${version}-arm64.dmg" release-assets/
+          cp "artifacts/miter-windows-x64/Miter-${version}-windows-x64.zip" release-assets/
+          (
+            cd release-assets
+            sha256sum \
+              "miter-${version}-1-x86_64.pkg.tar.zst" \
+              "miter_${version}_amd64.deb" \
+              "Miter-${version}-arm64.dmg" \
+              "Miter-${version}-windows-x64.zip" > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+          cat > release-notes.md <<EOF
+          原生 Miter ${version}
+
+          ### 各平台安装包
+          - **Arch Linux x86_64** (\`miter-${version}-1-x86_64.pkg.tar.zst\`)：使用 \`sudo pacman -U miter-${version}-1-x86_64.pkg.tar.zst\` 安装；已在 Arch Linux 容器中通过 \`pacman -U\` 安装、桌面项校验与本地终端启动测试。
+          - **Linux (Ubuntu 24.04 / Debian amd64)** (\`miter_${version}_amd64.deb\`)：使用 \`sudo apt install ./miter_${version}_amd64.deb\` 安装；已验证解包后的窗口与本地终端。
+          - **macOS 15+ Apple Silicon** (\`Miter-${version}-arm64.dmg\`)：挂载 DMG 后拖入 Applications；已验证从挂载镜像启动窗口与本地终端（采用 ad-hoc 签名，未做 Apple 公证，仅适用于 Apple Silicon）。
+          - **Windows 10/11 x64** (\`Miter-${version}-windows-x64.zip\`)：下载 ZIP 完整解压后双击运行 \`Miter.exe\`；内置原生 ConPTY 本地终端与透明 WebView2 \`xterm.js\` 渲染，无需 WSL。
+
+          ### 更新内容
+          - **Windows 11 原生体验优化**：启用 DWM 原生圆角与激活/失焦边框配色，重构顶栏拖动控件命中检测与移动阈值（解决按键偶发无反应及双击按钮误还原窗口）。
+          - **全局字体与清晰原图壁纸**：统一主界面、设置页、工具箱与模态弹窗字体渲染（\`Inter Variable\` + \`Microsoft YaHei UI\`）；移除壁纸降采样柔化，支持最高 4K 原图清晰渲染与 HiDPI 物理像素级缓存缩放。
+          - **Termark 风格内嵌设置页与模态弹窗**：新增窗口内嵌式设置视图，重构创建/编辑主机、分组、图标、快捷命令、导入备份等全部模态对话框及右侧工具箱面板。
+
+          下载后可使用 \`SHA256SUMS\` 校验安装包完整性。
+          EOF
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" release-assets/* --clobber
+            gh release edit "$tag" --title "Miter ${version}" --notes-file release-notes.md
+          else
+            gh release create "$tag" release-assets/* --title "Miter ${version}" --notes-file release-notes.md --verify-tag
+          fi

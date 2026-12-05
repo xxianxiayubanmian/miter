@@ -1,6 +1,6 @@
 [package]
 name = "miter"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "MIT"
 readme = false
