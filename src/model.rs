@@ -38,7 +38,7 @@ fn default_font() -> String {
     "Monospace".into()
 }
 fn default_font_size() -> u16 {
-    12
+    if cfg!(windows) { 13 } else { 12 }
 }
 fn default_scrollback() -> u32 {
     10_000

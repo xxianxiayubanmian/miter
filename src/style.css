@@ -3,7 +3,7 @@
 window.misaki, dialog.misaki {
   background-color: @canvas;
   color: @text;
-  font-size: 14px;
+  font-size: 13px;
 }
 window.misaki { background-color: @workspace-bg; }
 
@@ -58,71 +58,86 @@ window.misaki { background-color: @workspace-bg; }
 /* Sidebar ----------------------------------------------------------------- */
 
 .misaki .sidebar list, .misaki .sidebar viewport { background: transparent; }
-.misaki .sidebar-actions { min-height: 42px; }
-.misaki .sidebar entry {
-  min-height: 24px;
-  padding: 3px 11px;
-  border: 1px solid @line;
-  border-radius: 7px;
-  background: transparent;
+.misaki .sidebar-actions { min-height: 30px; }
+.misaki button.sidebar-local {
+  min-height: 26px;
+  padding: 2px 10px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: alpha(@field, 0.72);
   color: @text;
+}
+.misaki button.sidebar-local .action-label { font-size: 12px; font-weight: 500; }
+.misaki button.sidebar-local:hover { background: @hover; }
+.misaki .sidebar entry {
+  min-height: 28px;
+  padding: 3px 10px;
+  border: 1px solid alpha(@line, 0.75);
+  border-radius: 7px;
+  background: alpha(@field, 0.65);
+  color: @text;
+  font-size: 13px;
 }
 .misaki .sidebar entry:focus { border-color: @accent; }
 .misaki .sidebar row { background: transparent; color: @text; }
 .misaki .sidebar row.connection-row {
-  background: @sidebar-row;
+  background: transparent;
   border: 1px solid transparent;
-  border-radius: 8px;
-  margin-bottom: 4px;
-  min-height: 38px;
-  padding: 0 14px;
+  border-radius: 7px;
+  margin-bottom: 2px;
+  min-height: 32px;
+  padding: 2px 10px;
 }
 .misaki .sidebar row.connection-row:hover { background: @hover; }
 .misaki .sidebar row.connection-row:selected {
   background: @accent-bg;
   border-color: alpha(@accent, 0.28);
 }
-.misaki .sidebar row.host-group { margin: 8px 0 2px; }
+.misaki .sidebar row.host-group { margin: 6px 0 2px; }
 .misaki .sidebar row.host-group:hover { background: transparent; }
 .misaki .sidebar .group-toggle {
   background: transparent;
   border: 0;
-  border-radius: 8px;
+  border-radius: 7px;
   padding: 3px 5px;
   min-height: 0;
 }
 .misaki .sidebar .group-toggle:hover { background: alpha(@hover, 0.55); }
 .misaki .group-title { color: @muted; font-size: 12px; font-weight: 600; }
-.misaki .connection-label { color: @text; font-size: 16px; font-weight: 500; }
+.misaki .connection-label { color: @text; font-size: 13px; font-weight: 500; }
 .misaki .icon-tile {
   background: transparent;
   border-radius: 0;
-  padding: 2px;
+  padding: 1px;
 }
 .misaki .connection-avatar {
-  background: @avatar-bg;
-  border-radius: 50%;
+  background: alpha(@text, 0.08);
+  border-radius: 6px;
   color: @muted;
-  min-width: 23px;
-  min-height: 23px;
-  padding: 0;
+  min-width: 20px;
+  min-height: 20px;
+  padding: 2px;
 }
 .misaki .sidebar-empty {
   padding: 12px 6px;
 }
 .misaki .empty-copy { color: @muted; font-size: 13px; }
+.misaki separator.sidebar-rule {
+  min-height: 1px;
+  background: alpha(@line, 0.45);
+  margin: 2px 8px 0;
+}
 .misaki button.sidebar-footer {
   min-height: 30px;
-  background: @sidebar-row;
+  background: transparent;
   border: 1px solid transparent;
-  border-radius: 8px;
-  padding: 4px 14px;
-  color: @text;
+  border-radius: 7px;
+  padding: 4px 10px;
+  color: @muted;
 }
-.misaki button.sidebar-footer:hover { background: @hover; }
+.misaki button.sidebar-footer:hover { background: @hover; color: @text; }
 .misaki button.sidebar-footer:focus { border-color: @accent; }
-.misaki .sidebar-footer .action-label { font-size: 15px; }
-
+.misaki .sidebar-footer .action-label { font-size: 13px; }
 /* Buttons and fields ------------------------------------------------------- */
 
 .misaki button {
@@ -155,12 +170,26 @@ window.misaki { background-color: @workspace-bg; }
   color: @accent-dark;
   background: @accent;
   border-color: transparent;
-  border-radius: 999px;
+  border-radius: 7px;
   font-weight: 600;
-  padding: 6px 16px;
+  padding: 5px 14px;
 }
 .misaki button.primary-action:hover { background: mix(@accent, @text, 0.08); }
 .misaki button.primary-action label { color: @accent-dark; }
+.misaki button.danger-action {
+  color: @danger;
+  background: alpha(@danger, 0.12);
+  border: 1px solid alpha(@danger, 0.28);
+  border-radius: 7px;
+  font-weight: 500;
+  padding: 5px 14px;
+}
+.misaki button.danger-action:hover {
+  background: alpha(@danger, 0.22);
+  border-color: alpha(@danger, 0.48);
+  color: @danger;
+}
+.misaki button.danger-action label { color: @danger; }
 .misaki button.danger, .misaki .danger { color: @danger; }
 .misaki .action-label { font-size: 13px; }
 
@@ -183,12 +212,12 @@ window.misaki { background-color: @workspace-bg; }
 .misaki spinbutton button { border: 0; padding: 4px 8px; min-width: 14px; background: transparent; }
 .misaki spinbutton entry { border: 0; background: transparent; }
 .misaki checkbutton check {
-  background: @field;
+  background: transparent;
   color: @accent-dark;
-  border: 1px solid alpha(@text, 0.14);
-  border-radius: 6px;
-  min-width: 18px;
-  min-height: 18px;
+  border: 1px solid alpha(@text, 0.26);
+  border-radius: 4px;
+  min-width: 16px;
+  min-height: 16px;
 }
 .misaki checkbutton check:checked { background: @accent; border-color: @accent; }
 
@@ -196,67 +225,83 @@ window.misaki { background-color: @workspace-bg; }
 
 .misaki .window-strip {
   background: transparent;
-  min-height: 45px;
-  padding: 0 3px;
+  min-height: 40px;
+  padding: 0 6px;
 }
 .misaki .wallpaper .work-strip { background: alpha(@workspace-bg, 0.78); }
 .misaki .window-strip scrolledwindow,
 .misaki .window-strip viewport { background: transparent; }
 .misaki button.icon-button.shell-icon {
-  min-width: 30px;
+  min-width: 28px;
   min-height: 28px;
   padding: 0 4px;
   border-radius: 6px;
 }
 .misaki button.icon-button.shell-icon:focus { border-color: @accent; }
-.misaki button.icon-button.shell-icon.close:hover { background: @danger; }
-.misaki separator.window-rule { background: @window-rule; }
+.misaki button.icon-button.shell-icon.close:hover { background: @danger; color: #ffffff; }
+.misaki separator.window-rule { background: alpha(@window-rule, 0.65); }
 .misaki .tab-chip {
   border: 1px solid transparent;
-  border-radius: 8px;
+  border-radius: 7px;
   color: @muted;
   background: transparent;
-  padding: 2px;
+  padding: 0 2px;
+  min-height: 28px;
 }
+.misaki .tab-chip:hover:not(.active) { background: alpha(@hover, 0.65); color: @text; }
 .misaki .tab-chip.active {
   background: alpha(@panel, 0.92);
-  border-color: alpha(@text, 0.07);
+  border-color: alpha(@text, 0.08);
   color: @text;
-  box-shadow: 0 2px 8px alpha(#000000, 0.06);
+  box-shadow: none;
 }
-.misaki .tab-chip button { padding: 3px 6px; border: 0; background: transparent; border-radius: 7px; }
-.misaki .tab-chip button:hover { background: alpha(@hover, 0.8); }
-.misaki .tab-close { min-width: 24px; min-height: 24px; padding: 2px; }
+.misaki .tab-chip button {
+  padding: 2px 7px;
+  min-height: 26px;
+  border: 0;
+  background: transparent;
+  border-radius: 6px;
+  color: inherit;
+}
+.misaki .tab-chip button:hover { background: transparent; }
+.misaki .tab-label { font-size: 13px; font-weight: 500; }
+.misaki .tab-close { min-width: 20px; min-height: 20px; padding: 2px; border-radius: 5px; }
+.misaki .tab-chip button.tab-close:hover { background: alpha(@text, 0.14); color: @text; }
 
 .misaki .term-header {
   background: transparent;
   border-bottom: 1px solid alpha(@line, 0.35);
-  padding: 10px 12px;
+  padding: 5px 12px;
+  min-height: 30px;
 }
 .misaki .wallpaper .term-header { background: transparent; }
+.misaki .term-title { font-size: 13px; font-weight: 600; color: @text; }
+.misaki .term-detail { font-size: 12px; color: @muted; }
 .misaki .session-tag {
-  background: alpha(@accent, 0.12);
+  background: alpha(@accent, 0.14);
   color: @accent;
-  border-radius: 6px;
-  padding: 3px 8px;
+  border-radius: 5px;
+  padding: 2px 7px;
   font-size: 11px;
   font-weight: 600;
 }
 .misaki .session-status {
-  background: alpha(@field, 0.9);
+  background: alpha(@field, 0.85);
   color: @muted;
+  border: 1px solid transparent;
   border-radius: 999px;
-  padding: 3px 10px;
+  padding: 2px 8px;
   font-size: 11px;
 }
 .misaki .session-latency {
-  background: alpha(@accent, 0.10);
+  background: alpha(@accent, 0.12);
   color: @accent;
   border-radius: 999px;
-  padding: 3px 9px;
+  padding: 2px 8px;
   font-size: 11px;
+  font-weight: 500;
 }
-.misaki .terminal { padding: 10px 14px 12px; border: 0; background: transparent; }
+.misaki .terminal { padding: 8px 12px 10px; border: 0; background: transparent; }
 .misaki .terminal-surface { background: transparent; }
 .misaki .work-card stack, .misaki .work-card viewport, .misaki .work-card scrolledwindow,
 .misaki .term-body { background: transparent; }
@@ -275,21 +320,22 @@ window.misaki { background-color: @workspace-bg; }
   font-weight: normal;
   color: @text;
 }
-.misaki .welcome-title { font-size: 60px; }
-.misaki .welcome-subtitle { font-size: 28px; }
+.misaki .welcome-title { font-size: 46px; font-weight: 600; }
+.misaki .welcome-subtitle { font-size: 15px; color: @muted; margin-top: 4px; }
 .misaki button.welcome-local {
-  min-width: 118px;
-  min-height: 34px;
-  padding: 4px 9px;
-  border: 1px solid @welcome-edge;
-  border-radius: 5px;
-  background: @panel;
+  min-width: 132px;
+  min-height: 36px;
+  padding: 6px 18px;
+  border: 1px solid alpha(@accent, 0.45);
+  border-radius: 9px;
+  background: alpha(@accent, 0.16);
   color: @text;
   font-size: 13px;
-  box-shadow: 4px 4px 0 #000000;
+  font-weight: 600;
+  box-shadow: 0 4px 14px alpha(#000000, 0.14);
 }
-.misaki button.welcome-local:hover { background: @sidebar-row; }
-.misaki button.welcome-local:active { box-shadow: 2px 2px 0 #000000; }
+.misaki button.welcome-local:hover { background: alpha(@accent, 0.26); border-color: @accent; }
+.misaki button.welcome-local:active { background: alpha(@accent, 0.34); }
 .misaki button.welcome-local:focus { border-color: @accent; }
 
 /* Floating tool rail ------------------------------------------------------- */
@@ -303,37 +349,44 @@ window.misaki { background-color: @workspace-bg; }
   box-shadow: none;
 }
 .misaki .rail button {
-  min-height: 0;
-  min-width: 0;
-  padding: 6px;
+  min-height: 30px;
+  min-width: 30px;
+  padding: 5px;
   border-radius: 8px;
   background: transparent;
   border: 1px solid transparent;
+  color: @muted;
 }
-.misaki .rail button:hover { background: alpha(@hover, 0.8); }
-.misaki .rail button.active { background: alpha(@accent, 0.12); border-color: alpha(@accent, 0.16); }
+.misaki .rail button:hover { background: alpha(@hover, 0.85); color: @text; }
+.misaki .rail button.active {
+  background: alpha(@accent, 0.16);
+  border-color: alpha(@accent, 0.30);
+  color: @accent;
+}
 
 /* Dock and tool panes ------------------------------------------------------ */
 
 .misaki .dock-header, .misaki .panel-header {
-  border-bottom: 1px solid alpha(@line, 0.35);
+  padding-bottom: 10px;
+  border-bottom: 1px solid alpha(@line, 0.42);
 }
 .misaki .panel-mark {
   background: alpha(@field, 0.9);
+  border: 1px solid alpha(@text, 0.06);
   border-radius: 8px;
   padding: 6px;
 }
-.misaki .panel-title { font-size: 15px; font-weight: 600; color: @text; }
+.misaki .panel-title { font-size: 14px; font-weight: 600; color: @text; }
 .misaki .panel-subtitle { font-size: 11px; color: @muted; }
 .misaki .dock-card notebook { border: 0; }
 .misaki .dock-scroll, .misaki .dock-scroll viewport { background: transparent; }
 .misaki .file-actions button { padding: 5px; }
 .misaki .path-bar {
   background: alpha(@field, 0.55);
-  border: 1px solid alpha(@text, 0.05);
-  border-radius: 8px;
+  border: 1px solid alpha(@text, 0.06);
+  border-radius: 7px;
   padding: 2px 4px;
-  min-height: 34px;
+  min-height: 30px;
 }
 .misaki .path-bar button { min-width: 26px; min-height: 26px; padding: 4px; border-radius: 6px; }
 .misaki .path-bar button:hover { background: @hover; }
@@ -349,7 +402,7 @@ window.misaki { background-color: @workspace-bg; }
 .misaki .crumb-current { color: @text; font-weight: 600; }
 .misaki .path-sep { color: @quiet; font-size: 11px; }
 .misaki .file-tools { padding: 1px 0; }
-.misaki .file-tools button { min-width: 30px; min-height: 30px; padding: 4px; border-radius: 7px; background: transparent; }
+.misaki .file-tools button { min-width: 28px; min-height: 28px; padding: 4px; border-radius: 7px; background: transparent; }
 .misaki .file-tools button:hover { background: @hover; }
 .misaki .file-divider { min-width: 1px; background: alpha(@line, 0.55); margin: 4px 5px; }
 .misaki .file-toggle { color: @muted; }
@@ -375,13 +428,13 @@ window.misaki { background-color: @workspace-bg; }
 }
 .misaki .file-sort:hover { background: @hover; color: @text; }
 .misaki .file-select-all check { min-width: 16px; min-height: 16px; border-radius: 5px; }
-.misaki .file-list { background: transparent; border: 0; }
-.misaki .file-list.view { background: transparent; }
-.misaki .file-list.view:selected { background: alpha(@accent, 0.13); color: @text; }
-.misaki .file-list.view:hover { background: alpha(@text, 0.03); }
+.misaki .file-list { background: transparent; border: 0; border-radius: 0; }
+.misaki .file-list.view { background: transparent; border-radius: 0; }
+.misaki .file-list.view:selected { background: alpha(@accent, 0.16); color: @text; }
+.misaki .file-list.view:hover { background: alpha(@text, 0.06); }
 .misaki treeview.view check {
-  background: alpha(@field, 0.9);
-  border: 1px solid alpha(@text, 0.22);
+  background: transparent;
+  border: 1px solid alpha(@text, 0.26);
   border-radius: 4px;
   min-width: 14px;
   min-height: 14px;
@@ -397,10 +450,15 @@ popover.background {
 .misaki .file-status { color: @quiet; font-size: 11px; padding: 2px 2px 0; }
 .misaki .file-status.danger { color: @danger; }
 
-.misaki treeview, .misaki textview, .misaki textview text {
+.misaki treeview, .misaki treeview.view {
+  background: transparent;
+  color: @text;
+  border-radius: 0;
+}
+.misaki textview, .misaki textview text {
   background: alpha(@field, 0.45);
   color: @text;
-  border-radius: 10px;
+  border-radius: 8px;
 }
 .misaki .wallpaper treeview.view:not(:selected),
 .misaki .wallpaper treeview.view:not(:selected):hover { background: alpha(@field, 0.28); }
@@ -475,26 +533,29 @@ popover.background {
 
 .misaki .tool-tabs {
   padding: 3px;
-  border: 1px solid alpha(@text, 0.05);
-  border-radius: 10px;
-  background: alpha(@field, 0.55);
+  border: 1px solid alpha(@line, 0.65);
+  border-radius: 9px;
+  background: alpha(@modal-track, 0.85);
 }
 .misaki .tool-tabs button {
-  padding: 6px 8px;
+  padding: 5px 8px;
   min-width: 0;
-  border-radius: 8px;
+  min-height: 26px;
+  border-radius: 6px;
   background: transparent;
-  border-color: transparent;
+  border: 1px solid transparent;
   color: @muted;
+  font-size: 12px;
+  font-weight: 500;
 }
-.misaki .tool-tabs button:hover { background: alpha(@text, 0.04); color: @text; }
+.misaki .tool-tabs button:hover { background: alpha(@text, 0.05); color: @text; }
 .misaki .tool-tabs button.active {
-  background: alpha(@panel, 0.92);
+  background: alpha(@modal-seg-active, 0.9);
+  border-color: alpha(@modal-seg-border, 0.6);
   color: @text;
-  box-shadow: 0 2px 8px alpha(#000000, 0.08);
+  box-shadow: none;
 }
 .misaki .tool-tabs button .tool-secondary { background: transparent; padding: 0 2px; }
-
 .misaki progressbar.tool-progress trough {
   min-height: 6px;
   border-radius: 3px;
@@ -512,7 +573,13 @@ popover.background {
   border-radius: 8px;
   padding: 6px 10px;
 }
-.misaki .tool-panel entry { background: alpha(@field, 0.9); border-radius: 8px; }
+.misaki .tool-panel entry {
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 13px;
+  background: alpha(@field, 0.9);
+  border-radius: 7px;
+}
 
 /* Menus, dialogs, scrollbars ---------------------------------------------- */
 
@@ -530,41 +597,52 @@ menu .menu-icon, menu .menu-label { color: @text; }
 menu .menu-danger { color: @danger; }
 
 dialog.misaki {
-  background-color: transparent;
+  background-color: @modal-bg;
   color: @text;
-  border-radius: 14px;
+  border-radius: 12px;
 }
 dialog.misaki decoration {
   background-color: transparent;
   border: 0;
-  border-radius: 14px;
-  box-shadow: 0 22px 54px alpha(#000000, 0.45);
+  border-radius: 12px;
+  box-shadow: 0 24px 56px alpha(#000000, 0.50);
 }
 .misaki .glass-body {
-  background-color: alpha(@panel, 0.86);
+  background-color: @modal-bg;
   border-radius: 0;
 }
-dialog.misaki .dialog-header {
-  min-height: 44px;
-  padding: 2px 10px;
-  background: alpha(@panel, 0.82);
-  background-image: none;
+dialog.misaki .dialog-header-wrap {
+  background: @modal-bg;
   border: 0;
-  border-bottom: 1px solid alpha(@line, 0.35);
   box-shadow: none;
 }
-dialog.misaki .dialog-header .title,
-dialog.misaki .dialog-header label { color: @text; font-size: 14px; font-weight: 600; }
-dialog.misaki .dialog-header button.titlebutton {
-  min-height: 28px;
-  min-width: 28px;
-  padding: 4px;
+dialog.misaki .dialog-header {
+  min-height: 52px;
+  padding: 0 16px 0 22px;
+  background: @modal-bg;
+  background-image: none;
   border: 0;
-  border-radius: 999px;
-  background: transparent;
+  border-bottom: 1px solid @modal-border;
+  box-shadow: none;
+}
+dialog.misaki .dialog-title {
+  color: @text;
+  font-size: 15px;
+  font-weight: 600;
+}
+dialog.misaki button.dialog-close {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-radius: 7px;
+  background: @modal-btn;
+  border: 1px solid @modal-border;
   color: @muted;
 }
-dialog.misaki .dialog-header button.titlebutton:hover { background: @hover; color: @text; }
+dialog.misaki button.dialog-close:hover {
+  background: @modal-btn-hover;
+  color: @text;
+}
 .misaki .dialog-vbox, .misaki .dialog-action-area,
 .misaki notebook, .misaki notebook > stack, .misaki stack,
 .misaki scrolledwindow, .misaki viewport, .misaki .view,
@@ -573,45 +651,286 @@ dialog.misaki .dialog-header button.titlebutton:hover { background: @hover; colo
   background-image: none;
   color: @text;
 }
-.misaki .glass-body {
-  background-color: alpha(@panel, 0.80);
-}
 .misaki .glass-body label { color: @text; }
 .misaki .glass-body .field-label { color: @muted; }
 .misaki .glass-body .tool-secondary,
 .misaki .glass-body .dialog-description { color: @muted; }
 dialog.misaki label { color: @text; }
-dialog.misaki .dialog-description, dialog.misaki .muted, dialog.misaki .tool-secondary { color: @muted; }
-dialog.misaki button { min-height: 32px; padding: 6px 16px; }
-dialog.misaki button.primary-action label { color: @accent-dark; }
+dialog.misaki .modal-label { color: @text; font-size: 13px; font-weight: 500; }
+dialog.misaki .required-mark { color: @required-star; font-size: 13px; font-weight: 600; }
+dialog.misaki .dialog-description, dialog.misaki .muted, dialog.misaki .tool-secondary { color: @muted; font-size: 12px; }
+dialog.misaki .dialog-body-copy { color: @text; font-size: 13px; }
+dialog.misaki .alert-badge {
+  background: @modal-field;
+  border: 1px solid @modal-border;
+  border-radius: 9px;
+  padding: 9px;
+}
+dialog.misaki button {
+  min-height: 34px;
+  padding: 5px 15px;
+  border-radius: 8px;
+  background: @modal-btn;
+  border: 1px solid @modal-border;
+  color: @text;
+  font-size: 13px;
+  font-weight: 500;
+}
+dialog.misaki button:hover { background: @modal-btn-hover; }
+dialog.misaki button:disabled {
+  background: alpha(@modal-btn, 0.55);
+  border-color: alpha(@modal-border, 0.55);
+  color: alpha(@muted, 0.55);
+}
+dialog.misaki button:disabled label { color: alpha(@muted, 0.55); }
+dialog.misaki button.primary-action {
+  background: @modal-primary-bg;
+  border-color: transparent;
+  border-radius: 8px;
+  color: @modal-primary-fg;
+  font-weight: 600;
+}
+dialog.misaki button.primary-action:hover { background: @modal-primary-hover; }
+dialog.misaki button.primary-action label { color: @modal-primary-fg; font-weight: 600; }
+dialog.misaki button.primary-action:disabled {
+  background: alpha(@text, 0.12);
+  border-color: alpha(@modal-border, 0.65);
+  color: alpha(@text, 0.40);
+}
+dialog.misaki button.primary-action:disabled label { color: alpha(@text, 0.40); }
+dialog.misaki button.danger-action {
+  background: alpha(@danger, 0.12);
+  border-color: alpha(@danger, 0.30);
+  color: @danger;
+}
+dialog.misaki button.danger-action:hover { background: alpha(@danger, 0.20); }
+dialog.misaki button.danger-action label { color: @danger; }
+dialog.misaki .host-icon-label { color: @muted; font-size: 11px; }
+dialog.misaki .danger { color: @danger; font-size: 12px; }
 dialog.misaki .dialog-action-area {
-  background-color: alpha(@panel, 0.82);
-  border-top: 1px solid alpha(@line, 0.7);
-  padding: 10px 16px;
+  background-color: @modal-bg;
+  border-top: 1px solid @modal-border;
+  padding: 12px 22px;
 }
-dialog.misaki notebook > header { background: transparent; border-bottom: 1px solid alpha(@line, 0.5); }
-dialog.misaki notebook > header tab:checked { background: alpha(@field, 0.55); }
-dialog.misaki notebook > header tab {
-  padding: 8px 14px;
-  color: @muted;
-  border-radius: 8px;
-  margin: 4px 2px;
-}
-dialog.misaki notebook > header tab:hover { color: @text; }
-dialog.misaki notebook > header tab:checked {
-  color: @text;
-  background: alpha(@field, 0.9);
-  box-shadow: none;
-  border-bottom: 0;
-}
+dialog.misaki .dialog-action-area button { border-radius: 8px; min-height: 34px; padding: 5px 16px; }
 dialog.misaki entry, dialog.misaki spinbutton {
-  background: alpha(@field, 0.62);
+  background: @modal-field;
   color: @text;
+  border: 1px solid @modal-border;
   border-radius: 8px;
+  min-height: 36px;
+  padding: 4px 11px;
+  font-size: 13px;
 }
-dialog.misaki .dialog-action-area button { border-radius: 999px; }
+dialog.misaki entry:focus, dialog.misaki spinbutton:focus { border-color: @modal-seg-border; }
+dialog.misaki .password-box {
+  background: @modal-field;
+  border: 1px solid @modal-border;
+  border-radius: 8px;
+  min-height: 36px;
+}
+dialog.misaki .password-box entry.password-entry {
+  background: transparent;
+  border: 0;
+  min-height: 34px;
+  padding: 4px 6px 4px 11px;
+}
+dialog.misaki .password-box button.password-toggle {
+  background: transparent;
+  border: 0;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0 6px;
+  color: @muted;
+}
+dialog.misaki .password-box button.password-toggle:hover { color: @text; background: transparent; }
+dialog.misaki button.modal-icon-btn {
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0;
+  border-radius: 8px;
+  background: @modal-field;
+  border: 1px solid @modal-border;
+  color: @muted;
+}
+dialog.misaki button.modal-icon-btn:hover { background: @modal-btn-hover; color: @text; }
+dialog.misaki combobox button {
+  background: @modal-field;
+  border: 1px solid @modal-border;
+  border-radius: 8px;
+  min-height: 36px;
+  padding: 4px 11px;
+}
+dialog.misaki combobox button:hover { background: @modal-btn-hover; }
+dialog.misaki combobox entry {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+dialog.misaki combobox entry + button {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  border-left: 0;
+  min-width: 34px;
+  padding: 4px 8px;
+}
+dialog.misaki .notes-field {
+  border: 1px solid @modal-border;
+  border-radius: 8px;
+  background: @modal-field;
+  padding: 8px 10px;
+}
+dialog.misaki .notes-field textview,
+dialog.misaki .notes-field textview text {
+  background: transparent;
+  color: @text;
+  font-size: 13px;
+}
+dialog.misaki .notes-placeholder {
+  color: @quiet;
+  font-size: 13px;
+}
+dialog.misaki expander.modal-advanced title {
+  padding: 4px 0;
+  color: @muted;
+  font-size: 13px;
+  font-weight: 500;
+}
+dialog.misaki expander.modal-advanced title:hover { color: @text; }
 dialog.misaki .section-kicker { color: @muted; font-size: 12px; font-weight: 600; }
-dialog.misaki .field-label { color: @text; font-size: 12px; }
+dialog.misaki .field-label { color: @muted; font-size: 12px; font-weight: 500; }
+
+/* Shared segmented pill control (Termark modal & settings) ---------------- */
+
+.misaki .segmented-track {
+  background: @modal-track;
+  border: 1px solid @modal-border;
+  border-radius: 9px;
+  padding: 3px;
+}
+.misaki .segmented-track.sub-track { padding: 2px; border-radius: 8px; }
+.misaki button.segmented-btn {
+  min-height: 30px;
+  min-width: 0;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: @muted;
+  font-size: 13px;
+  font-weight: 500;
+}
+.misaki .segmented-track.sub-track button.segmented-btn { min-height: 26px; font-size: 12px; }
+.misaki button.segmented-btn:hover:not(.active) { color: @text; background: alpha(@text, 0.05); }
+.misaki button.segmented-btn.active {
+  background: @modal-seg-active;
+  border-color: @modal-seg-border;
+  color: @text;
+  font-weight: 500;
+}
+dialog.misaki button.segmented-btn label { color: @muted; font-weight: 500; }
+dialog.misaki button.segmented-btn:hover:not(.active) label { color: @text; }
+dialog.misaki button.segmented-btn.active label { color: @text; font-weight: 500; }
+
+/* In-window Settings view (Termark-style) --------------------------------- */
+
+.misaki .settings-view { background: @workspace-bg; }
+.misaki .settings-nav {
+  background: @sidebar-bg;
+  border-right: 1px solid alpha(@line, 0.45);
+}
+.misaki button.settings-back {
+  min-height: 34px;
+  padding: 5px 12px;
+  border-radius: 8px;
+  border: 1px solid alpha(@text, 0.08);
+  background: alpha(@field, 0.75);
+  color: @text;
+}
+.misaki button.settings-back:hover { background: @hover; }
+.misaki button.settings-back .action-label { font-size: 13px; font-weight: 500; }
+.misaki .settings-nav-group {
+  color: @quiet;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 6px 10px 4px;
+}
+.misaki button.settings-nav-item {
+  min-height: 32px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: @muted;
+}
+.misaki button.settings-nav-item:hover:not(.active) {
+  background: alpha(@hover, 0.7);
+  color: @text;
+}
+.misaki button.settings-nav-item.active {
+  background: alpha(@field, 0.92);
+  border-color: alpha(@text, 0.08);
+  color: @text;
+}
+.misaki .settings-nav-label { font-size: 13px; font-weight: 500; }
+.misaki .settings-nav-footer { border-top: 1px solid alpha(@line, 0.30); }
+
+.misaki .settings-top-strip { min-height: 36px; padding: 2px 6px 0; }
+.misaki .settings-page-header { padding: 6px 56px 14px; }
+.misaki .settings-page-title { font-size: 21px; font-weight: 600; color: @text; }
+.misaki .settings-page-subtitle { font-size: 12px; color: @muted; }
+.misaki .settings-status-pill {
+  background: alpha(@text, 0.08);
+  color: @muted;
+  border-radius: 7px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+.misaki .settings-status-pill.dirty {
+  background: alpha(@warning, 0.16);
+  color: @warning;
+}
+.misaki button.settings-action-btn {
+  min-height: 30px;
+  padding: 4px 12px;
+  border-radius: 7px;
+  border: 1px solid alpha(@text, 0.10);
+  background: alpha(@field, 0.72);
+  color: @text;
+  font-size: 12px;
+  font-weight: 500;
+}
+.misaki button.settings-action-btn:hover { background: @hover; }
+.misaki button.settings-save-btn {
+  min-height: 32px;
+  padding: 4px 16px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.misaki .settings-column { padding: 4px 56px 36px; }
+.misaki .settings-card {
+  background: alpha(@panel, 0.78);
+  border: 1px solid alpha(@line, 0.55);
+  border-radius: 11px;
+  padding: 18px 20px;
+}
+.misaki .settings-card-title { font-size: 14px; font-weight: 600; color: @text; }
+.misaki .settings-list-row {
+  background: alpha(@field, 0.52);
+  border: 1px solid alpha(@text, 0.08);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.misaki .settings-card entry,
+.misaki .settings-card spinbutton,
+.misaki .settings-card combobox button {
+  background: alpha(@field, 0.76);
+  border: 1px solid alpha(@line, 0.75);
+  border-radius: 8px;
+  min-height: 32px;
+}
+.misaki .settings-card entry:focus,
+.misaki .settings-card spinbutton:focus { border-color: @accent; }
 .misaki scale.wallpaper-opacity { color: @text; }
 .misaki scale.wallpaper-opacity trough {
   min-height: 4px;
@@ -628,12 +947,9 @@ dialog.misaki .field-label { color: @text; font-size: 12px; }
   border: 1px solid alpha(@text, 0.12);
   border-radius: 12px;
   background: alpha(@field, 0.55);
-  min-height: 128px;
+  min-height: 140px;
   min-width: 260px;
 }
-dialog.settings-window .wallpaper { background: transparent; }
-dialog.settings-window .wallpaper notebook > stack { background: transparent; }
-
 .misaki separator { min-width: 1px; min-height: 1px; color: alpha(@line, 0.7); background: alpha(@line, 0.7); }
 .misaki paned > separator { min-width: 1px; background: alpha(@line, 0.35); }
 .misaki paned > separator:hover { background: alpha(@accent, 0.22); }
@@ -683,23 +999,23 @@ tooltip.background label, tooltip label { color: @text; background: transparent;
   font-weight: 600;
 }
 .misaki .host-icon-button {
-  min-width: 44px;
-  min-height: 44px;
-  padding: 6px;
-  border-radius: 10px;
-  border: 1px dashed alpha(@text, 0.22);
-  background: alpha(@field, 0.65);
+  min-width: 38px;
+  min-height: 38px;
+  padding: 0;
+  border-radius: 8px;
+  border: 1px dashed alpha(@text, 0.24);
+  background: @modal-field;
 }
-.misaki .host-icon-button:hover { border-color: @accent; background: alpha(@accent, 0.08); }
+.misaki .host-icon-button:hover { border-color: @modal-seg-border; background: @modal-btn-hover; }
 .misaki .host-icon-choice {
-  background: alpha(@field, 0.55);
-  border: 1px solid transparent;
+  background: @modal-field;
+  border: 1px solid @modal-border;
   border-radius: 9px;
   padding: 8px 6px;
   min-width: 72px;
 }
-.misaki .host-icon-choice:hover { background: @hover; border-color: alpha(@accent, 0.3); }
-.misaki .host-icon-choice.selected { border-color: @accent; background: alpha(@accent, 0.1); }
+.misaki .host-icon-choice:hover { background: @modal-btn-hover; border-color: @modal-seg-border; }
+.misaki .host-icon-choice.selected { border-color: @accent; background: alpha(@accent, 0.14); }
 .misaki .host-icon-label { font-size: 11px; color: @muted; }
 .misaki .host-icon-upload { border-radius: 8px; }
 .misaki .notes-field {
@@ -718,16 +1034,21 @@ tooltip.background label, tooltip label { color: @text; background: transparent;
 
 .misaki .snippet-list { background: transparent; }
 .misaki .snippet-row {
-  background: alpha(@raised, 0.48);
-  border: 1px solid alpha(@text, 0.05);
-  border-radius: 8px;
-  margin: 3px 2px;
+  background: alpha(@raised, 0.52);
+  border: 1px solid alpha(@text, 0.07);
+  border-radius: 9px;
+  margin: 3px 0;
 }
-.misaki .snippet-row:hover { background: alpha(@raised, 0.76); border-color: alpha(@text, 0.10); }
-.misaki .snippet-title { font-size: 13px; font-weight: 600; color: @text; }
+.misaki .snippet-row:hover { background: alpha(@raised, 0.82); border-color: alpha(@text, 0.14); }
+.misaki .snippet-badge {
+  background: alpha(@text, 0.07);
+  border-radius: 6px;
+  padding: 6px;
+}
+.misaki .snippet-title { font-size: 13px; font-weight: 500; color: @text; }
 .misaki .snippet-command {
   font-family: monospace;
-  font-size: 11px;
+  font-size: 12px;
   color: @muted;
 }
 
@@ -736,18 +1057,25 @@ tooltip.background label, tooltip label { color: @text; background: transparent;
 .misaki .process-sort {
   padding: 3px;
   border-radius: 9px;
-  background: alpha(@field, 0.55);
-  border: 1px solid alpha(@text, 0.05);
+  background: alpha(@modal-track, 0.85);
+  border: 1px solid alpha(@line, 0.65);
 }
 .misaki .process-sort-button {
   padding: 5px 10px;
-  border-radius: 7px;
+  min-height: 26px;
+  border-radius: 6px;
   background: transparent;
-  border: 0;
+  border: 1px solid transparent;
   color: @muted;
+  font-size: 12px;
+  font-weight: 500;
 }
 .misaki .process-sort-button:hover { background: alpha(@text, 0.05); color: @text; }
-.misaki .process-sort-button.active { background: alpha(@panel, 0.9); color: @text; }
+.misaki .process-sort-button.active {
+  background: alpha(@modal-seg-active, 0.9);
+  border-color: alpha(@modal-seg-border, 0.6);
+  color: @text;
+}
 .misaki .process-row {
   background: alpha(@raised, 0.5);
   border: 1px solid alpha(@text, 0.05);

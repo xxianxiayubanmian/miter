@@ -104,6 +104,7 @@ jobs:
           update: true
           install: >-
             libarchive
+            jq
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-rust
             mingw-w64-ucrt-x86_64-pkgconf
@@ -116,8 +117,14 @@ jobs:
         run: |
           set -euo pipefail
           rustc --version --verbose
-          cargo test --locked --bin miter -- terminal::tests transport::tests file_backend::tests profile::tests monitors:: path_command::tests
-          cargo build --locked --release --bin miter
+          build_log=$(mktemp)
+          trap 'rm -f "$build_log"' EXIT
+          cargo build --locked --release --bin miter --message-format=json-render-diagnostics > "$build_log"
+          loader_dir=$(jq -r 'select(.reason == "build-script-executed" and (.package_id | test("#webview2-com-sys@"))) | .out_dir' "$build_log")
+          export MITER_WEBVIEW2_LOADER="$(cygpath -u "$loader_dir")/x64/WebView2Loader.dll"
+          test -f "$MITER_WEBVIEW2_LOADER"
+          export PATH="$(dirname "$MITER_WEBVIEW2_LOADER"):$PATH"
+          cargo test --locked --bin miter -- terminal::tests transport::tests file_backend::tests profile::tests monitors:: path_command::tests wallpaper::tests
           version=$(target/release/miter.exe --version | tr -d '\r')
           packaging/windows/package.sh target/release/miter.exe dist/windows "${version#Miter }"
       - name: Smoke-test extracted Windows package

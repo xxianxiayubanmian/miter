@@ -1,28 +1,102 @@
 use crate::{model::Appearance, ui};
 use anyhow::{Context, Result, bail, ensure};
 use gtk::{gdk_pixbuf, glib, prelude::*};
+#[cfg(windows)]
+use std::sync::Arc;
 use std::{
     cell::{Cell, RefCell},
     io::{Read, Write},
-    path::Path,
+    path::{Component, Path},
     process::{Command, Stdio},
     rc::Rc,
 };
 
 const LIMIT: u64 = 20 * 1024 * 1024;
+const MAX_DIMENSION: i32 = 4096;
 
 pub struct Wallpaper {
     surface: gtk::Overlay,
     state: Rc<State>,
 }
 
+struct CachedCover {
+    generation: u64,
+    width: i32,
+    height: i32,
+    pixbuf: gdk_pixbuf::Pixbuf,
+}
 #[derive(Default)]
 struct State {
     generation: Cell<u64>,
     source: RefCell<String>,
     image: RefCell<Option<gdk_pixbuf::Pixbuf>>,
+    #[cfg(windows)]
+    web_image: RefCell<Option<Arc<[u8]>>>,
     opacity: Cell<f64>,
     radius: Cell<i32>,
+}
+
+#[cfg(windows)]
+pub struct TerminalWallpaper {
+    state: std::rc::Weak<State>,
+    surface: glib::WeakRef<gtk::Overlay>,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalWallpaperGeometry {
+    pub revision: u64,
+    opacity: f64,
+    width: i32,
+    height: i32,
+    x: i32,
+    y: i32,
+    terminal_width: i32,
+}
+
+#[cfg(windows)]
+impl TerminalWallpaper {
+    pub fn geometry(&self, terminal: &gtk::DrawingArea) -> Option<TerminalWallpaperGeometry> {
+        let state = self.state.upgrade()?;
+        let opacity = state.opacity.get();
+        if opacity <= 0.0 || state.image.borrow().is_none() {
+            return None;
+        }
+        let surface = self.surface.upgrade()?;
+        let (x, y) = terminal.translate_coordinates(&surface, 0, 0)?;
+        Some(TerminalWallpaperGeometry {
+            revision: state.generation.get(),
+            opacity,
+            width: surface.allocated_width(),
+            height: surface.allocated_height(),
+            x,
+            y,
+            terminal_width: terminal.allocated_width(),
+        })
+    }
+
+    pub fn png(&self, revision: u64) -> Option<Arc<[u8]>> {
+        let state = self.state.upgrade()?;
+        if state.generation.get() != revision {
+            return None;
+        }
+        let mut cached = state.web_image.borrow_mut();
+        if cached.is_none() {
+            let image = state.image.borrow();
+            *cached = match image
+                .as_ref()?
+                .save_to_bufferv("png", &[("compression", "1")])
+            {
+                Ok(buffer) => Some(buffer.into()),
+                Err(error) => {
+                    eprintln!("Miter: 无法为终端编码背景图片：{error}");
+                    None
+                }
+            };
+        }
+        cached.clone()
+    }
 }
 
 impl Wallpaper {
@@ -33,6 +107,7 @@ impl Wallpaper {
         surface.add(content);
         let state = Rc::new(State::default());
         let shared = state.clone();
+        let cache: RefCell<Option<CachedCover>> = RefCell::new(None);
         surface.connect_draw(move |widget, cr| {
             let image = shared.image.borrow();
             if let Some(image) = image.as_ref().filter(|_| shared.opacity.get() > 0.0) {
@@ -45,7 +120,37 @@ impl Wallpaper {
                     rounded_rect(cr, 0.5, 0.5, width - 1.0, height - 1.0, radius);
                     let _ = cr.clip();
                 }
-                ui::background_cover(cr, image, width, height, shared.opacity.get());
+                let fallback = f64::from(widget.scale_factor().max(1));
+                let (dx, _) = cr.user_to_device_distance(1.0, 0.0).unwrap_or((fallback, 0.0));
+                let (_, dy) = cr.user_to_device_distance(0.0, 1.0).unwrap_or((0.0, fallback));
+                let target_w = (width * dx.abs().max(1.0)).round().max(1.0) as i32;
+                let target_h = (height * dy.abs().max(1.0)).round().max(1.0) as i32;
+                let generation = shared.generation.get();
+                let mut cached = cache.borrow_mut();
+                let needs_rebuild = cached.as_ref().is_none_or(|entry| {
+                    entry.generation != generation
+                        || entry.width != target_w
+                        || entry.height != target_h
+                });
+                if needs_rebuild {
+                    *cached = cover_pixbuf(image, target_w, target_h).map(|pixbuf| CachedCover {
+                        generation,
+                        width: target_w,
+                        height: target_h,
+                        pixbuf,
+                    });
+                }
+                if let Some(entry) = cached.as_ref() {
+                    use gtk::gdk::prelude::GdkContextExt;
+                    let _ = cr.save();
+                    cr.scale(width / f64::from(entry.width), height / f64::from(entry.height));
+                    cr.set_source_pixbuf(&entry.pixbuf, 0.0, 0.0);
+                    cr.source().set_filter(gtk::cairo::Filter::Fast);
+                    let _ = cr.paint_with_alpha(shared.opacity.get());
+                    let _ = cr.restore();
+                } else {
+                    ui::background_cover(cr, image, width, height, shared.opacity.get());
+                }
                 if radius > 0.0 {
                     let _ = cr.restore();
                     rounded_rect(cr, 0.5, 0.5, width - 1.0, height - 1.0, radius);
@@ -80,8 +185,17 @@ impl Wallpaper {
         preview
     }
 
+    #[cfg(not(windows))]
     pub fn is_visible(&self) -> bool {
         self.state.opacity.get() > 0.0 && self.state.image.borrow().is_some()
+    }
+
+    #[cfg(windows)]
+    pub fn for_terminal(&self) -> TerminalWallpaper {
+        TerminalWallpaper {
+            state: Rc::downgrade(&self.state),
+            surface: self.surface.downgrade(),
+        }
     }
 
     pub fn set_opacity(&self, opacity: u8) {
@@ -106,6 +220,8 @@ impl Wallpaper {
         let generation = self.state.generation.get().wrapping_add(1);
         self.state.generation.set(generation);
         self.state.image.replace(None);
+        #[cfg(windows)]
+        self.state.web_image.take();
         self.set_opacity(settings.wallpaper_opacity);
         if source.is_empty() {
             return;
@@ -125,7 +241,7 @@ impl Wallpaper {
                 }
                 match result.and_then(|bytes| decode(&bytes)) {
                     Ok(image) => {
-                        state.image.replace(Some(soften(&image).unwrap_or(image)));
+                        state.image.replace(Some(image));
                         update_surface(&state, &surface);
                         cb(Ok(()));
                     }
@@ -157,6 +273,12 @@ fn rounded_rect(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, radius
 }
 
 fn read_image(source: &str, proxy: Option<&str>) -> Result<Vec<u8>> {
+    let path = Path::new(source);
+    // On Windows a drive letter looks like a URL scheme. Resolve native
+    // path prefixes before treating the source as a URL.
+    if matches!(path.components().next(), Some(Component::Prefix(_))) {
+        return read_local(path);
+    }
     if let Ok(url) = url::Url::parse(source) {
         match url.scheme() {
             "http" | "https" => {
@@ -235,7 +357,7 @@ fn read_image(source: &str, proxy: Option<&str>) -> Result<Vec<u8>> {
             _ => bail!("背景仅支持本地文件和 HTTP(S) 地址"),
         }
     }
-    read_local(Path::new(source))
+    read_local(path)
 }
 
 fn read_local(path: &Path) -> Result<Vec<u8>> {
@@ -251,8 +373,8 @@ fn read_local(path: &Path) -> Result<Vec<u8>> {
 fn decode(bytes: &[u8]) -> Result<gdk_pixbuf::Pixbuf> {
     let loader = gdk_pixbuf::PixbufLoader::new();
     loader.connect_size_prepared(|loader, w, h| {
-        if w.max(h) > 2560 {
-            let scale = 2560.0 / f64::from(w.max(h));
+        if w.max(h) > MAX_DIMENSION {
+            let scale = f64::from(MAX_DIMENSION) / f64::from(w.max(h));
             loader.set_size(
                 (f64::from(w) * scale).round().max(1.) as i32,
                 (f64::from(h) * scale).round().max(1.) as i32,
@@ -264,12 +386,71 @@ fn decode(bytes: &[u8]) -> Result<gdk_pixbuf::Pixbuf> {
     loader.pixbuf().context("无法解码背景图片")
 }
 
-// Keep a downsampled backdrop so it reads as frosted glass behind text.
-// Cairo scales it to fill the window at paint time.
-fn soften(image: &gdk_pixbuf::Pixbuf) -> Result<gdk_pixbuf::Pixbuf> {
-    let width = (image.width() / 3).max(1);
-    let height = (image.height() / 3).max(1);
-    image
-        .scale_simple(width, height, gdk_pixbuf::InterpType::Bilinear)
-        .context("无法柔化背景图片")
+fn cover_pixbuf(
+    image: &gdk_pixbuf::Pixbuf,
+    target_w: i32,
+    target_h: i32,
+) -> Option<gdk_pixbuf::Pixbuf> {
+    if target_w <= 0 || target_h <= 0 || image.width() <= 0 || image.height() <= 0 {
+        return None;
+    }
+    if image.width() == target_w && image.height() == target_h {
+        return Some(image.clone());
+    }
+    let dest = gdk_pixbuf::Pixbuf::new(
+        gdk_pixbuf::Colorspace::Rgb,
+        image.has_alpha(),
+        8,
+        target_w,
+        target_h,
+    )?;
+    let scale = (f64::from(target_w) / f64::from(image.width()))
+        .max(f64::from(target_h) / f64::from(image.height()));
+    let offset_x = (f64::from(target_w) - f64::from(image.width()) * scale) / 2.0;
+    let offset_y = (f64::from(target_h) - f64::from(image.height()) * scale) / 2.0;
+    image.scale(
+        &dest,
+        0,
+        0,
+        target_w,
+        target_h,
+        offset_x,
+        offset_y,
+        scale,
+        scale,
+        gdk_pixbuf::InterpType::Bilinear,
+    );
+    Some(dest)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::{cover_pixbuf, decode, read_image};
+    use gtk::gdk_pixbuf;
+
+    #[test]
+    fn reads_wallpaper_from_windows_path_and_file_url() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("背景 图片.png");
+        let bytes = b"local wallpaper bytes";
+        std::fs::write(&path, bytes).unwrap();
+        let url = url::Url::from_file_path(&path).unwrap();
+        for source in [path.to_str().unwrap(), url.as_str()] {
+            assert_eq!(read_image(source, None).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn keeps_4k_resolution_and_scales_crisp_cover() {
+        let raw = gdk_pixbuf::Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, false, 8, 3840, 2160)
+            .expect("3840x2160 pixbuf");
+        let encoded = raw
+            .save_to_bufferv("png", &[("compression", "1")])
+            .expect("png bytes");
+        let decoded = decode(&encoded).expect("decoded 4k wallpaper");
+        assert_eq!((decoded.width(), decoded.height()), (3840, 2160));
+
+        let cover = cover_pixbuf(&decoded, 1280, 800).expect("cover pixbuf");
+        assert_eq!((cover.width(), cover.height()), (1280, 800));
+    }
 }

@@ -246,9 +246,9 @@ struct ProcessPane {
 
 impl ProcessPane {
     fn new(endpoint: Endpoint) -> Rc<Self> {
-        let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
         ui::class(&root, "tool-panel");
-        ui::bounds(&root, 9, 10, 9);
+        ui::bounds(&root, 10, 12, 10);
 
         let (header, subtitle, refresh_button) = heading(Tool::Processes, "正在读取进程…");
         root.pack_start(&header, false, false, 0);
@@ -257,7 +257,8 @@ impl ProcessPane {
         filter.set_width_chars(10);
         root.pack_start(&filter, false, false, 0);
 
-        let sort_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        let sort_row = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+        sort_row.set_homogeneous(true);
         ui::class(&sort_row, "process-sort");
         let mut sort_buttons = Vec::new();
         for (sort, label) in [(ProcessSort::Memory, "内存"), (ProcessSort::Cpu, "CPU")] {
@@ -285,7 +286,7 @@ impl ProcessPane {
                 accessible.set_name(&format!("按{label}排序"));
             }
             button.set_tooltip_text(Some(&format!("按{label}占用排序")));
-            sort_row.pack_start(&button, false, false, 0);
+            sort_row.pack_start(&button, true, true, 0);
             sort_buttons.push((sort, button));
         }
         root.pack_start(&sort_row, false, false, 0);

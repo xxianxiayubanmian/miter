@@ -294,11 +294,10 @@ struct Ring {
 
 impl MetricsPane {
     pub(super) fn new(endpoint: Endpoint) -> Rc<Self> {
-        let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
         ui::class(&root, "tool-panel");
         root.set_size_request(260, -1);
-        ui::bounds(&root, 8, 10, 6);
-
+        ui::bounds(&root, 10, 12, 10);
         let (header, subtitle, refresh_button) =
             heading(Tool::Metrics, "系统概况 · CPU、内存、GPU 与网络");
         root.pack_start(&header, false, false, 0);

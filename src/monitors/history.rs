@@ -51,10 +51,9 @@ pub struct HistoryPane {
 
 impl HistoryPane {
     pub(super) fn new(endpoint: Endpoint) -> Rc<Self> {
-        let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
         ui::class(&root, "tool-panel");
-        ui::bounds(&root, 9, 10, 9);
-
+        ui::bounds(&root, 10, 12, 10);
         let (header, subtitle, refresh_button) = heading(Tool::History, "读取 Shell 历史…");
         root.pack_start(&header, false, false, 0);
         let filter = gtk::SearchEntry::new();

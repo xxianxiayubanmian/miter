@@ -81,8 +81,8 @@ pub(crate) struct CliPage {
 }
 
 pub(crate) fn page(enabled: bool) -> CliPage {
-    let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    ui::bounds(&body, 22, 22, 22);
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 14);
+    ui::bounds(&body, 18, 20, 18);
 
     let access = grid();
     ui::section(&access, 0, "外部访问");
@@ -110,28 +110,22 @@ pub(crate) fn page(enabled: bool) -> CliPage {
     let skill_actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let refresh = gtk::Button::with_label("检查状态");
     let copy = gtk::Button::with_label("复制技能内容");
+    refresh.set_can_focus(false);
+    copy.set_can_focus(false);
+    ui::class(&refresh, "settings-action-btn");
+    ui::class(&copy, "settings-action-btn");
     skill_actions.pack_start(&ui::text("Agent Skills", "section-kicker"), true, true, 0);
     skill_actions.pack_start(&refresh, false, false, 0);
     skill_actions.pack_start(&copy, false, false, 0);
     skills.attach(&skill_actions, 0, 0, 2, 1);
     let skill_notice = wrapping("安装技能不会开启 CLI 或修改 Shell 配置。", "tool-secondary");
     skills.attach(&skill_notice, 0, 1, 2, 1);
-
     let target_rows = gtk::Box::new(gtk::Orientation::Vertical, 8);
     let mut rows = Vec::new();
     let targets = targets();
-    for (index, target) in targets.into_iter().enumerate() {
-        if index > 0 {
-            target_rows.pack_start(
-                &gtk::Separator::new(gtk::Orientation::Horizontal),
-                false,
-                false,
-                0,
-            );
-        }
+    for target in targets {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        row.set_margin_top(2);
-        row.set_margin_bottom(2);
+        ui::class(&row, "settings-list-row");
         let info = gtk::Box::new(gtk::Orientation::Vertical, 3);
         let heading = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         heading.pack_start(&ui::text(target.name, "field-label"), false, false, 0);
@@ -145,8 +139,13 @@ pub(crate) fn page(enabled: bool) -> CliPage {
         let status = wrapping("", "tool-secondary");
         info.pack_start(&status, false, false, 0);
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        actions.set_valign(gtk::Align::Center);
         let install = gtk::Button::new();
         let remove = gtk::Button::with_label("移除");
+        install.set_can_focus(false);
+        remove.set_can_focus(false);
+        ui::class(&install, "settings-action-btn");
+        ui::class(&remove, "settings-action-btn");
         if let Some(accessible) = install.accessible() {
             accessible.set_name(&format!("安装 {} 技能", target.name));
         }

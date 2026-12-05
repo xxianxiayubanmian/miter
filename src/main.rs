@@ -9,12 +9,17 @@ mod path_command;
 mod profile;
 mod protocol;
 mod proxy;
+mod settings_view;
 #[cfg_attr(windows, path = "terminal_windows.rs")]
 mod terminal;
 #[cfg_attr(windows, path = "transport_windows.rs")]
 mod transport;
 mod ui;
 mod wallpaper;
+#[cfg(windows)]
+mod windows_frame;
+#[cfg(windows)]
+mod windows_typography;
 mod workspace;
 
 use gtk::{gio, prelude::*};
@@ -53,6 +58,11 @@ fn main() -> gtk::glib::ExitCode {
                 gtk::glib::ExitCode::FAILURE
             }
         };
+    }
+    #[cfg(windows)]
+    {
+        windows_frame::configure_gtk();
+        windows_typography::configure_gtk();
     }
     let owner = Rc::new(RefCell::new(None::<Rc<workspace::Workspace>>));
     let application =

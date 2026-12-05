@@ -539,7 +539,7 @@ pub(super) struct NetworkPane {
     root: gtk::Box,
     subtitle: gtk::Label,
     refresh_button: gtk::Button,
-    search: gtk::Entry,
+    search: gtk::SearchEntry,
     protocols: gtk::ComboBoxText,
     states: gtk::ComboBoxText,
     list: gtk::ListBox,
@@ -558,20 +558,16 @@ pub(super) struct NetworkPane {
 
 impl NetworkPane {
     pub(super) fn new(endpoint: Endpoint) -> Rc<Self> {
-        let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
         ui::class(&root, "tool-panel");
         root.set_size_request(260, -1);
-        ui::bounds(&root, 4, 4, 4);
+        ui::bounds(&root, 10, 12, 10);
 
         let (header, subtitle, refresh_button) = heading(Tool::Network, "TCP / UDP 套接字");
         root.pack_start(&header, false, false, 0);
 
-        let search = gtk::Entry::new();
+        let search = gtk::SearchEntry::new();
         search.set_placeholder_text(Some(SEARCH_PLACEHOLDER));
-        search.set_icon_from_icon_name(
-            gtk::EntryIconPosition::Primary,
-            Some("system-search-symbolic"),
-        );
         search.set_width_chars(10);
         search.set_hexpand(true);
         root.pack_start(&search, false, false, 0);

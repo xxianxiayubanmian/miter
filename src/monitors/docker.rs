@@ -321,11 +321,10 @@ pub(super) struct DockerPane {
 
 impl DockerPane {
     pub(super) fn new(endpoint: Endpoint) -> Rc<Self> {
-        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
         ui::class(&root, "tool-panel");
         root.set_size_request(260, -1);
-        ui::bounds(&root, 6, 8, 6);
-
+        ui::bounds(&root, 10, 12, 10);
         let (header, subtitle, refresh_button) = heading(Tool::Docker, "读取中…");
         root.pack_start(&header, false, false, 0);
 
@@ -2043,6 +2042,8 @@ impl DockerPane {
             &[("关闭", gtk::ResponseType::Close)],
         );
         dialog.set_default_size(760, 520);
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        ui::bounds(&body, 16, 20, 16);
         let view = gtk::TextView::new();
         view.set_editable(false);
         view.set_cursor_visible(false);
@@ -2059,7 +2060,9 @@ impl DockerPane {
         let scrolled = gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
         scrolled.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
         scrolled.add(&view);
-        dialog.content_area().pack_start(&scrolled, true, true, 0);
+        ui::class(&scrolled, "notes-field");
+        body.pack_start(&scrolled, true, true, 0);
+        dialog.content_area().pack_start(&body, true, true, 0);
         dialog.show_all();
         self.dialog_open.set(true);
         dialog.run();
@@ -2080,9 +2083,9 @@ impl DockerPane {
         let dialog = ui::dialogue("容器详情", &window, &[("关闭", gtk::ResponseType::Close)]);
         dialog.set_default_size(520, -1);
         let grid = gtk::Grid::new();
-        grid.set_row_spacing(6);
-        grid.set_column_spacing(14);
-        ui::bounds(&grid, 8, 10, 10);
+        grid.set_row_spacing(10);
+        grid.set_column_spacing(16);
+        ui::bounds(&grid, 16, 20, 16);
         let mut row = 0;
 
         let fields = [

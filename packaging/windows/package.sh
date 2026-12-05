@@ -13,12 +13,15 @@ mkdir -p -- "$2"
 output=$(cd -- "$2" && pwd)
 artifact="$output/Miter-$3-windows-x64.zip"
 version=$3
+loader=${MITER_WEBVIEW2_LOADER:?Missing WebView2Loader.dll from the locked Rust build}
+[[ -f $loader ]] || fatal 'WebView2 loader not found'
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 bundle="$stage/Miter"
 mkdir -p "$bundle/bin" "$bundle/share" "$bundle/licenses"
 objdump -f "$binary" | awk '/file format pei-x86-64/{ok=1} END{exit !ok}' || fatal 'Expected a native x64 Windows executable'
 install -m755 "$binary" "$bundle/bin/miter.exe"
+install -m755 "$loader" "$bundle/bin/webview2loader.dll"
 gcc -municode -mwindows -O2 -Wall -Wextra "$root/packaging/windows/launcher.c" -o "$bundle/Miter.exe"
 
 # The Windows GdkPixbuf build resolves relative module paths against the
@@ -86,6 +89,9 @@ for ((i=0; i<${#queue[@]}; i++)); do
     done <<< "$imports"
 done
 install -m644 "$root/LICENSE" "$root/assets/icons/LICENSE-Lucide.txt" "$root/assets/host-icons/LICENSE-SimpleIcons.txt" "$bundle/licenses/"
+install -m644 "$root/packaging/windows/licenses/"*.txt "$bundle/licenses/"
+install -m644 "$root/src/terminal_web/vendor/"*.txt "$bundle/licenses/"
+install -m644 "$root/assets/fonts/Inter-OFL.txt" "$bundle/licenses/"
 {
     if ((${#license_sources[@]})); then pacman -Qoq "${license_sources[@]}"; fi
     printf '%s\n' "$MINGW_PACKAGE_PREFIX-adwaita-icon-theme" "$MINGW_PACKAGE_PREFIX-hicolor-icon-theme"

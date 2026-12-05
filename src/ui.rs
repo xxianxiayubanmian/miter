@@ -1,11 +1,16 @@
 use gdk::prelude::GdkContextExt;
 use gtk::{gdk, gdk_pixbuf, glib, pango, prelude::*};
-use std::{cell::RefCell, collections::HashMap};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+};
 
 /// Theme ink for embedded line icons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum Ink {
+    Current,
     Text,
     Muted,
     Accent,
@@ -15,15 +20,16 @@ pub enum Ink {
     Danger,
 }
 
-fn ink_name(ink: Ink) -> &'static str {
+fn ink_name(ink: Ink) -> Option<&'static str> {
     match ink {
-        Ink::Text => "text",
-        Ink::Muted => "muted",
-        Ink::Accent => "accent",
-        Ink::Inverse => "accent-dark",
-        Ink::Info => "info",
-        Ink::Warning => "warning",
-        Ink::Danger => "danger",
+        Ink::Current => None,
+        Ink::Text => Some("text"),
+        Ink::Muted => Some("muted"),
+        Ink::Accent => Some("accent"),
+        Ink::Inverse => Some("accent-dark"),
+        Ink::Info => Some("info"),
+        Ink::Warning => Some("warning"),
+        Ink::Danger => Some("danger"),
     }
 }
 
@@ -44,6 +50,7 @@ macro_rules! icon_table {
 icon_table!(
     "activity",
     "arrow-down",
+    "arrow-left",
     "arrow-up",
     "bookmark",
     "boxes",
@@ -68,6 +75,7 @@ icon_table!(
     "hard-drive",
     "history",
     "image",
+    "info",
     "layers",
     "link",
     "list-tree",
@@ -87,6 +95,7 @@ icon_table!(
     "search-x",
     "server",
     "settings",
+    "shield",
     "square-terminal",
     "terminal",
     "thermometer",
@@ -117,16 +126,26 @@ pub fn lucide(name: &str, size: i32, ink: Ink) -> gtk::DrawingArea {
     let icon = name.to_string();
     area.connect_draw(move |area, cr| {
         let style = area.style_context();
-        let color = style
-            .lookup_color(ink_name(ink))
-            .unwrap_or_else(|| style.color(gtk::StateFlags::NORMAL));
+        let (color, alpha) = match ink_name(ink) {
+            Some(name) => (
+                style
+                    .lookup_color(name)
+                    .unwrap_or_else(|| style.color(style.state())),
+                1.0,
+            ),
+            None => {
+                let color = style.color(style.state());
+                (color, color.alpha())
+            }
+        };
         if let Some(mask) = icon_mask(&icon, size) {
-            cr.set_source_rgba(color.red(), color.green(), color.blue(), 1.0);
+            cr.set_source_rgba(color.red(), color.green(), color.blue(), alpha);
             let _ = cr.mask_surface(&mask, 0.0, 0.0);
         }
         glib::Propagation::Proceed
     });
     area.connect_style_updated(|area| area.queue_draw());
+    area.connect_state_flags_changed(|area, _| area.queue_draw());
     area
 }
 
@@ -299,8 +318,8 @@ pub fn lucide_pixbuf(name: &str, size: i32, ink: Ink) -> Option<gdk_pixbuf::Pixb
     let mask = icon_mask(name, size)?;
     let probe = gtk::Label::new(None);
     let style = probe.style_context();
-    let color = style
-        .lookup_color(ink_name(ink))
+    let color = ink_name(ink)
+        .and_then(|name| style.lookup_color(name))
         .unwrap_or_else(|| style.color(gtk::StateFlags::NORMAL));
     let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, size, size).ok()?;
     let ctx = gtk::cairo::Context::new(&surface).ok()?;
@@ -349,7 +368,7 @@ pub fn lucide_button(name: &str, tooltip: &str) -> gtk::Button {
 pub fn lucide_button_sized(name: &str, tooltip: &str, size: i32) -> gtk::Button {
     let button = gtk::Button::new();
     button.set_focus_on_click(false);
-    button.add(&lucide(name, size, Ink::Muted));
+    button.add(&lucide(name, size, Ink::Current));
     if let Some(accessible) = button.accessible() {
         accessible.set_name(tooltip);
     }
@@ -357,7 +376,7 @@ pub fn lucide_button_sized(name: &str, tooltip: &str, size: i32) -> gtk::Button 
     class(&button, "icon-button");
     button
 }
-pub fn icon_tile(icon: &gtk::Image) -> gtk::Box {
+pub fn icon_tile(icon: &impl IsA<gtk::Widget>) -> gtk::Box {
     let tile = gtk::Box::new(gtk::Orientation::Vertical, 0);
     class(&tile, "icon-tile");
     tile.set_valign(gtk::Align::Center);
@@ -367,14 +386,14 @@ pub fn icon_tile(icon: &gtk::Image) -> gtk::Box {
 
 /// Icon chip plus title/subtitle, shared by the dock and tool panes.
 pub fn panel_header(icon: &str, title: &str, subtitle: &str) -> (gtk::Box, gtk::Label) {
-    let header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     class(&header, "panel-header");
     let mark = gtk::Box::new(gtk::Orientation::Vertical, 0);
     class(&mark, "panel-mark");
     mark.set_valign(gtk::Align::Center);
-    mark.add(&lucide(icon, 16, Ink::Text));
+    mark.add(&lucide(icon, 15, Ink::Text));
     header.pack_start(&mark, false, false, 0);
-    let copy = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    let copy = gtk::Box::new(gtk::Orientation::Vertical, 1);
     let title_label = text(title, "panel-title");
     let subtitle_label = narrow(subtitle, "panel-subtitle");
     copy.pack_start(&title_label, false, false, 0);
@@ -387,20 +406,7 @@ pub fn lucide_action(name: &str, icon: &str, ink: Ink) -> gtk::Button {
     let button = gtk::Button::new();
     button.set_focus_on_click(false);
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    row.pack_start(&lucide(icon, 16, ink), false, false, 0);
-    row.pack_start(&text(name, "action-label"), false, false, 0);
-    button.add(&row);
-    if let Some(accessible) = button.accessible() {
-        accessible.set_name(name);
-    }
-    button
-}
-
-pub fn action(name: &str, icon_name: &str) -> gtk::Button {
-    let button = gtk::Button::new();
-    button.set_focus_on_click(false);
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    row.pack_start(&icon(icon_name, 16), false, false, 0);
+    row.pack_start(&lucide(icon, 15, ink), false, false, 0);
     row.pack_start(&text(name, "action-label"), false, false, 0);
     button.add(&row);
     if let Some(accessible) = button.accessible() {
@@ -423,14 +429,14 @@ pub fn scrolled() -> gtk::ScrolledWindow {
     scroll
 }
 
-pub fn protocol_icon(kind: &str) -> &'static str {
+pub fn protocol_lucide(kind: &str) -> &'static str {
     match kind {
-        "local" => "utilities-terminal-symbolic",
-        "web" => "web-browser-symbolic",
-        "serial" => "preferences-system-devices-symbolic",
-        "ftp" | "ftps" => "folder-remote-symbolic",
-        "rdp" | "vnc" | "spice" => "video-display-symbolic",
-        _ => "network-server-symbolic",
+        "local" => "square-terminal",
+        "web" => "globe",
+        "serial" => "cpu",
+        "ftp" | "ftps" | "sftp" => "folder",
+        "rdp" | "vnc" | "spice" => "monitor",
+        _ => "server",
     }
 }
 
@@ -464,6 +470,10 @@ pub fn mark(size: i32) -> gtk::Image {
     }
 }
 
+pub fn workspace_background(light: bool) -> [u8; 3] {
+    if light { [242, 242, 247] } else { [14, 16, 20] }
+}
+
 pub fn set_theme(provider: &gtk::CssProvider, light: bool) {
     const DARK: &str = "
 @define-color canvas #0e1014;
@@ -482,12 +492,23 @@ pub fn set_theme(provider: &gtk::CssProvider, light: bool) {
 @define-color info #8cc2ff;
 @define-color warning #ffc978;
 @define-color danger #ff8a80;
-@define-color workspace-bg #0e1014;
 @define-color sidebar-bg #151a22;
 @define-color sidebar-row #1c222d;
 @define-color avatar-bg #343e4d;
 @define-color window-rule #424b59;
-@define-color welcome-edge #758193;";
+@define-color welcome-edge #758193;
+@define-color modal-bg #18181b;
+@define-color modal-field #222226;
+@define-color modal-track #141417;
+@define-color modal-seg-active #3a3a40;
+@define-color modal-seg-border #52525b;
+@define-color modal-border #2c2c31;
+@define-color modal-btn #242429;
+@define-color modal-btn-hover #303037;
+@define-color modal-primary-bg #e4e4e7;
+@define-color modal-primary-hover #ffffff;
+@define-color modal-primary-fg #111113;
+@define-color required-star #ef4444;";
     const LIGHT: &str = "
 @define-color canvas #f5f5f7;
 @define-color panel #ffffff;
@@ -505,15 +526,154 @@ pub fn set_theme(provider: &gtk::CssProvider, light: bool) {
 @define-color info #0071e3;
 @define-color warning #b25000;
 @define-color danger #ff3b30;
-@define-color workspace-bg #f2f2f7;
 @define-color sidebar-bg #f2f2f7;
 @define-color sidebar-row #f7f7f7;
 @define-color avatar-bg #d9d9d9;
 @define-color window-rule #b1b1b4;
-@define-color welcome-edge #8a8a91;";
+@define-color welcome-edge #8a8a91;
+@define-color modal-bg #ffffff;
+@define-color modal-field #f6f6f8;
+@define-color modal-track #efeff3;
+@define-color modal-seg-active #ffffff;
+@define-color modal-seg-border #d4d4d8;
+@define-color modal-border #e4e4e7;
+@define-color modal-btn #f4f4f6;
+@define-color modal-btn-hover #e9e9ee;
+@define-color modal-primary-bg #18181b;
+@define-color modal-primary-hover #27272a;
+@define-color modal-primary-fg #ffffff;
+@define-color required-star #dc2626;";
+    #[cfg(windows)]
+    const PLATFORM_CSS: &str = "
+@define-color window-frame mix(@window-rule, @text, 0.3);
+window.misaki, dialog.misaki, menu, popover, tooltip {
+  font-family: \"Inter Variable\", \"Microsoft YaHei UI\", \"Microsoft YaHei\", \"Segoe UI\", sans-serif;
+  font-size: 13px;
+}
+.misaki .wallpaper .work-card,
+.misaki .wallpaper .work-strip,
+.misaki .wallpaper .sidebar,
+.misaki .wallpaper .dock-card,
+.misaki .wallpaper .rail,
+.misaki .wallpaper .settings-view,
+.misaki .wallpaper .settings-main,
+.misaki .wallpaper .settings-top-strip { background: transparent; }
+.misaki .wallpaper .settings-nav {
+  background: alpha(@sidebar-bg, 0.62);
+  border-right-color: alpha(@text, 0.10);
+}
+.misaki .wallpaper .settings-card {
+  background: alpha(@panel, 0.68);
+  border-color: alpha(@text, 0.12);
+}
+.misaki .wallpaper .settings-back,
+.misaki .wallpaper .settings-list-row,
+.misaki .wallpaper .settings-action-btn {
+  background: alpha(@field, 0.66);
+  border-color: alpha(@text, 0.12);
+}
+.misaki .wallpaper .settings-page-subtitle { color: alpha(@text, 0.72); }
+.misaki .wallpaper .settings-status-pill { background: alpha(@panel, 0.62); color: @text; }
+.misaki .wallpaper .settings-card .segmented-track {
+  background: alpha(@workspace-bg, 0.48);
+  border-color: alpha(@text, 0.12);
+}
+.misaki .wallpaper .settings-card .segmented-btn.active {
+  background: alpha(@panel, 0.88);
+  border-color: alpha(@text, 0.16);
+  color: @text;
+}
+.misaki .wallpaper .settings-back:hover,
+.misaki .wallpaper .settings-action-btn:hover,
+.misaki .wallpaper .settings-nav-item:hover:not(.active) { background: alpha(@text, 0.14); }
+.misaki .wallpaper .settings-nav-item.active {
+  background: alpha(@text, 0.16);
+  border-color: alpha(@text, 0.14);
+}
+.misaki .wallpaper .settings-card entry,
+.misaki .wallpaper .settings-card spinbutton,
+.misaki .wallpaper .settings-card combobox button,
+.misaki .wallpaper .settings-card .notes-field {
+  background: alpha(@workspace-bg, 0.42);
+  border-color: alpha(@text, 0.14);
+}
+.misaki .wallpaper .tab-chip.active {
+  background: alpha(@text, 0.14);
+  border-color: alpha(@text, 0.12);
+}
+.misaki .wallpaper .tab-chip:hover:not(.active) { background: alpha(@text, 0.08); }
+.misaki .wallpaper separator.window-rule,
+.misaki .wallpaper separator.sidebar-rule { background: alpha(@text, 0.10); }
+.misaki .wallpaper .sidebar-split > separator { border-left-color: alpha(@text, 0.10); }
+.misaki .wallpaper .dock-card,
+.misaki .wallpaper .rail { border-left-color: alpha(@text, 0.10); }
+.misaki .wallpaper .term-header,
+.misaki .wallpaper .panel-header,
+.misaki .wallpaper .dock-header,
+.misaki .wallpaper .tool-heading { border-bottom-color: alpha(@text, 0.10); }
+
+/* Keep contrast on controls, not on the panel behind them. */
+.misaki .wallpaper .sidebar row.connection-row:not(:selected) { background: transparent; }
+.misaki .wallpaper .sidebar row.connection-row:selected {
+  background: alpha(@accent, 0.22);
+  border-color: alpha(@accent, 0.30);
+}
+.misaki .wallpaper .sidebar button.sidebar-footer { background: transparent; }
+.misaki .wallpaper .sidebar button.sidebar-local,
+.misaki .wallpaper .sidebar .group-count,
+.misaki .wallpaper .sidebar entry,
+.misaki .wallpaper .dock-card entry,
+.misaki .wallpaper .dock-card .path-bar,
+.misaki .wallpaper .dock-card .panel-mark,
+.misaki .wallpaper .dock-card .tool-card,
+.misaki .wallpaper .dock-card .tool-tabs,
+.misaki .wallpaper .dock-card .process-sort,
+.misaki .wallpaper .dock-card .files-notebook > header tab:checked,
+.misaki .wallpaper .dock-card .tool-panel combobox button,
+.misaki .wallpaper .dock-card .snippet-row,
+.misaki .wallpaper .dock-card .process-row,
+.misaki .wallpaper .dock-card .history-row,
+.misaki .wallpaper .dock-card row.tool-row,
+.misaki .wallpaper .session-status {
+  background: alpha(@panel, 0.46);
+  border-color: alpha(@text, 0.10);
+}
+.misaki .wallpaper .dock-card .tool-tabs button.active,
+.misaki .wallpaper .dock-card .process-sort-button.active {
+  background: alpha(@panel, 0.82);
+  border-color: alpha(@text, 0.14);
+  color: @text;
+}
+.misaki .wallpaper .session-tag,
+.misaki .wallpaper .session-latency { background: alpha(@accent, 0.18); }
+.misaki .wallpaper .dock-card treeview.view:not(:selected) { background: transparent; }
+.misaki .wallpaper .sidebar row.connection-row:not(:selected):hover,
+.misaki .wallpaper .sidebar .group-toggle:hover,
+.misaki .wallpaper .sidebar button.sidebar-footer:hover,
+.misaki .wallpaper .sidebar button.sidebar-local:hover,
+.misaki .wallpaper .dock-card .snippet-row:hover,
+.misaki .wallpaper .dock-card .process-row:hover,
+.misaki .wallpaper .dock-card .history-row:hover,
+.misaki .wallpaper .dock-card row.tool-row:hover,
+.misaki .wallpaper .dock-card treeview.view:not(:selected):hover,
+.misaki .wallpaper .dock-card .tool-panel combobox button:hover,
+.misaki .wallpaper button.icon-button:hover,
+.misaki .wallpaper .rail button:hover { background: alpha(@text, 0.14); }
+.misaki .wallpaper button.icon-button.shell-icon.close:hover { background: @danger; color: #ffffff; }
+
+.misaki .welcome-title, .misaki .welcome-subtitle { font-family: inherit; }
+.misaki.opaque-dialog { background-color: @modal-bg; border-radius: 0; }
+.misaki.opaque-dialog decoration { border: 0; margin: 0; box-shadow: none; }
+.misaki.opaque-dialog .dialog-header { background-color: @modal-bg; }
+.misaki.opaque-dialog .glass-body { background-color: @modal-bg; }
+.misaki.opaque-dialog .dialog-action-area { background-color: @modal-bg; }
+";
+    #[cfg(not(windows))]
+    const PLATFORM_CSS: &str = "";
+    let [r, g, b] = workspace_background(light);
     let result = provider.load_from_data(
         format!(
-            "{}\n{}",
+            "@define-color workspace-bg #{r:02x}{g:02x}{b:02x};\n{}\n{}\n{PLATFORM_CSS}",
             if light { LIGHT } else { DARK },
             include_str!("style.css")
         )
@@ -528,6 +688,8 @@ pub fn set_theme(provider: &gtk::CssProvider, light: bool) {
 }
 
 pub fn install_theme(light: bool) -> gtk::CssProvider {
+    #[cfg(windows)]
+    crate::windows_typography::install();
     let provider = gtk::CssProvider::new();
     set_theme(&provider, light);
     if let Some(screen) = gdk::Screen::default() {
@@ -545,18 +707,26 @@ pub fn dialogue(
     parent: &impl IsA<gtk::Window>,
     buttons: &[(&str, gtk::ResponseType)],
 ) -> gtk::Dialog {
+    dialogue_opt(title, Some(parent.upcast_ref::<gtk::Window>()), buttons)
+}
+
+pub fn dialogue_opt(
+    title: &str,
+    parent: Option<&gtk::Window>,
+    buttons: &[(&str, gtk::ResponseType)],
+) -> gtk::Dialog {
     let dialog = gtk::Dialog::with_buttons(
         Some(title),
-        Some(parent.upcast_ref::<gtk::Window>()),
+        parent,
         gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
         buttons,
     );
     class(&dialog, "misaki");
     class(&dialog.content_area(), "glass-body");
-    enable_glass(&dialog);
+    prepare_dialog_frame(&dialog);
     install_titlebar(&dialog, title);
     dialog.set_resizable(true);
-    dialog.set_default_width(560);
+    dialog.set_default_width(540);
     if let Some(button) = dialog.widget_for_response(gtk::ResponseType::Accept) {
         class(&button, "primary-action");
     }
@@ -574,58 +744,316 @@ where
     unsafe { dialog.destroy() };
 }
 
-fn enable_glass<W: IsA<gtk::Window> + IsA<gtk::Widget>>(window: &W) {
-    let widget = window.upcast_ref::<gtk::Widget>();
-    widget.set_app_paintable(true);
-    if let Some(screen) = widget.screen()
-        && let Some(visual) = screen.rgba_visual()
+fn prepare_dialog_frame(window: &impl IsA<gtk::Window>) {
+    let window = window.upcast_ref::<gtk::Window>();
+    #[cfg(windows)]
     {
-        widget.set_visual(Some(&visual));
+        class(window, "opaque-dialog");
+        crate::windows_frame::install(window);
+    }
+    #[cfg(not(windows))]
+    {
+        let widget = window.upcast_ref::<gtk::Widget>();
+        widget.set_app_paintable(true);
+        if let Some(screen) = widget.screen()
+            && let Some(visual) = screen.rgba_visual()
+        {
+            widget.set_visual(Some(&visual));
+        }
     }
 }
 
+fn is_interactive_widget(widget: &gtk::Widget) -> bool {
+    widget.is::<gtk::Button>()
+        || widget.is::<gtk::Entry>()
+        || widget.is::<gtk::ComboBox>()
+        || widget.is::<gtk::Switch>()
+        || widget.is::<gtk::Scale>()
+        || widget.is::<gtk::Scrollbar>()
+        || widget.is::<gtk::TextView>()
+        || widget.is::<gtk::TreeView>()
+        || widget.is::<gtk::ListBoxRow>()
+        || widget.is::<gtk::Expander>()
+        || widget.style_context().has_class("tab-chip")
+}
+
+fn point_hits_interactive(
+    widget: &gtk::Widget,
+    window: &gtk::Window,
+    wx: i32,
+    wy: i32,
+) -> bool {
+    if !widget.is_visible() || !widget.is_mapped() {
+        return false;
+    }
+    let alloc = widget.allocation();
+    if alloc.width() <= 0 || alloc.height() <= 0 {
+        return false;
+    }
+    if let Some((cx, cy)) = widget.translate_coordinates(window, 0, 0) {
+        let inside = wx >= cx
+            && wx < cx + alloc.width()
+            && wy >= cy
+            && wy < cy + alloc.height();
+        if !inside {
+            return false;
+        }
+        if is_interactive_widget(widget) {
+            return true;
+        }
+    }
+    if let Ok(container) = widget.clone().downcast::<gtk::Container>() {
+        for child in container.children() {
+            if point_hits_interactive(&child, window, wx, wy) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn event_hits_interactive(
+    root: &gtk::Widget,
+    window: &gtk::Window,
+    event: &gdk::EventButton,
+) -> bool {
+    let Some(surface) = window.window() else {
+        return false;
+    };
+    let (left, top) = surface.root_coords(0, 0);
+    let (rx, ry) = event.root();
+    let wx = (rx - f64::from(left)).round() as i32;
+    let wy = (ry - f64::from(top)).round() as i32;
+    point_hits_interactive(root, window, wx, wy)
+}
+
+pub fn resize_from_edge(window: &gtk::Window, event: &gdk::EventButton) -> bool {
+    if event.button() != 1 || window.is_maximized() || !window.is_resizable() {
+        return false;
+    }
+    if event_hits_interactive(window.upcast_ref(), window, event) {
+        return false;
+    }
+    let Some(surface) = window.window() else {
+        return false;
+    };
+    let (left, top) = surface.root_coords(0, 0);
+    let (root_x, root_y) = event.root();
+    let x = root_x as i32 - left;
+    let y = root_y as i32 - top;
+    let edge = match (
+        x <= 5,
+        x >= window.allocated_width() - 5,
+        y <= 5,
+        y >= window.allocated_height() - 5,
+    ) {
+        (true, _, true, _) => gdk::WindowEdge::NorthWest,
+        (_, true, true, _) => gdk::WindowEdge::NorthEast,
+        (true, _, _, true) => gdk::WindowEdge::SouthWest,
+        (_, true, _, true) => gdk::WindowEdge::SouthEast,
+        (true, _, _, _) => gdk::WindowEdge::West,
+        (_, true, _, _) => gdk::WindowEdge::East,
+        (_, _, true, _) => gdk::WindowEdge::North,
+        (_, _, _, true) => gdk::WindowEdge::South,
+        _ => return false,
+    };
+    window.begin_resize_drag(edge, 1, root_x as i32, root_y as i32, event.time());
+    true
+}
+
+/// Enable top-bar window dragging (and optional double-click maximize) on empty space only.
+/// Interactive child controls (buttons, tabs, inputs) are never intercepted.
+pub fn attach_window_drag<W: IsA<gtk::Widget>>(
+    window: &gtk::Window,
+    widget: &W,
+    allow_maximize: bool,
+) {
+    widget.add_events(
+        gdk::EventMask::BUTTON_PRESS_MASK
+            | gdk::EventMask::BUTTON_RELEASE_MASK
+            | gdk::EventMask::BUTTON1_MOTION_MASK,
+    );
+    let press_origin: Rc<Cell<Option<(f64, f64, u32)>>> = Rc::new(Cell::new(None));
+
+    let weak = window.downgrade();
+    let origin_press = press_origin.clone();
+    widget.connect_button_press_event(move |widget, event| {
+        if event.button() != 1 {
+            return glib::Propagation::Proceed;
+        }
+        let Some(window) = weak.upgrade() else {
+            return glib::Propagation::Proceed;
+        };
+        if event_hits_interactive(widget.upcast_ref(), &window, event) {
+            origin_press.set(None);
+            return glib::Propagation::Proceed;
+        }
+        if resize_from_edge(&window, event) {
+            origin_press.set(None);
+            return glib::Propagation::Stop;
+        }
+        if allow_maximize && event.event_type() == gdk::EventType::DoubleButtonPress {
+            origin_press.set(None);
+            if window.is_maximized() {
+                window.unmaximize();
+            } else {
+                window.maximize();
+            }
+            return glib::Propagation::Stop;
+        }
+        if event.event_type() == gdk::EventType::ButtonPress {
+            let (rx, ry) = event.root();
+            origin_press.set(Some((rx, ry, event.time())));
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+
+    let weak = window.downgrade();
+    let origin_motion = press_origin.clone();
+    widget.connect_motion_notify_event(move |_, event| {
+        let Some((ox, oy, time)) = origin_motion.get() else {
+            return glib::Propagation::Proceed;
+        };
+        if !event.state().contains(gdk::ModifierType::BUTTON1_MASK) {
+            origin_motion.set(None);
+            return glib::Propagation::Proceed;
+        }
+        let (rx, ry) = event.root();
+        if (rx - ox).hypot(ry - oy) < 4.0 {
+            return glib::Propagation::Proceed;
+        }
+        origin_motion.set(None);
+        let Some(window) = weak.upgrade() else {
+            return glib::Propagation::Proceed;
+        };
+        #[cfg(windows)]
+        if crate::windows_frame::begin_drag(&window) {
+            return glib::Propagation::Stop;
+        }
+        window.begin_move_drag(1, rx as i32, ry as i32, time);
+        glib::Propagation::Stop
+    });
+
+    let origin_release = press_origin;
+    widget.connect_button_release_event(move |_, event| {
+        if event.button() == 1 {
+            origin_release.set(None);
+        }
+        glib::Propagation::Proceed
+    });
+}
+
 fn install_titlebar<W: IsA<gtk::Window>>(window: &W, title: &str) {
-    let header = gtk::HeaderBar::new();
-    header.set_title(Some(title));
-    header.set_show_close_button(true);
-    header.set_decoration_layout(Some(":close"));
-    class(&header, "dialog-header");
-    window.set_titlebar(Some(&header));
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    class(&bar, "dialog-header");
+    let title_label = text(title, "dialog-title");
+    title_label.set_xalign(0.0);
+    title_label.set_ellipsize(pango::EllipsizeMode::End);
+    title_label.set_valign(gtk::Align::Center);
+    bar.pack_start(&title_label, true, true, 0);
+    let close = lucide_button_sized("x", "关闭", 14);
+    class(&close, "dialog-close");
+    close.set_valign(gtk::Align::Center);
+    close.set_can_focus(false);
+    let weak = window.upcast_ref::<gtk::Window>().downgrade();
+    close.connect_clicked(move |_| {
+        if let Some(window) = weak.upgrade() {
+            if let Ok(dialog) = window.clone().downcast::<gtk::Dialog>() {
+                dialog.response(gtk::ResponseType::DeleteEvent);
+            } else {
+                window.close();
+            }
+        }
+    });
+    bar.pack_end(&close, false, false, 0);
+    let drag = gtk::EventBox::new();
+    drag.set_visible_window(true);
+    class(&drag, "titlebar");
+    class(&drag, "dialog-header-wrap");
+    drag.add(&bar);
+    attach_window_drag(window.upcast_ref::<gtk::Window>(), &drag, false);
+    window.set_titlebar(Some(&drag));
+}
+
+fn build_alert_body(icon_name: &str, ink: Ink, body: &str) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+    bounds(&row, 18, 20, 18);
+    let badge = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    class(&badge, "alert-badge");
+    badge.set_valign(gtk::Align::Start);
+    badge.add(&lucide(icon_name, 18, ink));
+    row.pack_start(&badge, false, false, 0);
+    let copy = text(body, "dialog-body-copy");
+    copy.set_line_wrap(true);
+    copy.set_line_wrap_mode(pango::WrapMode::WordChar);
+    copy.set_max_width_chars(52);
+    copy.set_selectable(true);
+    copy.set_valign(gtk::Align::Center);
+    row.pack_start(&copy, true, true, 0);
+    row
 }
 
 pub fn message(parent: &gtk::ApplicationWindow, heading: &str, body: &str, kind: gtk::MessageType) {
-    let dialog = gtk::MessageDialog::new(
-        Some(parent),
-        gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
-        kind,
-        gtk::ButtonsType::Close,
-        heading,
-    );
-    class(&dialog, "misaki");
-    class(&dialog.content_area(), "glass-body");
-    enable_glass(&dialog);
-    install_titlebar(&dialog, heading);
-    dialog.set_secondary_text(Some(body));
+    let dialog = dialogue(heading, parent, &[("确定", gtk::ResponseType::Accept)]);
+    dialog.set_default_size(430, -1);
+    dialog.set_resizable(false);
+    let (icon_name, ink) = match kind {
+        gtk::MessageType::Error => ("x", Ink::Danger),
+        gtk::MessageType::Warning => ("shield", Ink::Warning),
+        _ => ("info", Ink::Info),
+    };
+    dialog
+        .content_area()
+        .pack_start(&build_alert_body(icon_name, ink, body), true, true, 0);
+    dialog.set_default_response(gtk::ResponseType::Accept);
     dialog.connect_response(|dialog, _| dismiss(dialog));
-    dialog.show();
+    dialog.show_all();
 }
 
 pub fn confirm(parent: &gtk::ApplicationWindow, heading: &str, body: &str) -> bool {
-    let dialog = gtk::MessageDialog::new(
-        Some(parent),
-        gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
-        gtk::MessageType::Question,
-        gtk::ButtonsType::None,
+    confirm_action(
+        Some(parent.upcast_ref::<gtk::Window>()),
         heading,
+        body,
+        "取消",
+        "继续",
+        false,
+    )
+}
+
+pub fn confirm_action(
+    parent: Option<&gtk::Window>,
+    heading: &str,
+    body: &str,
+    cancel_label: &str,
+    accept_label: &str,
+    destructive: bool,
+) -> bool {
+    let dialog = dialogue_opt(
+        heading,
+        parent,
+        &[
+            (cancel_label, gtk::ResponseType::Cancel),
+            (accept_label, gtk::ResponseType::Accept),
+        ],
     );
-    class(&dialog, "misaki");
-    class(&dialog.content_area(), "glass-body");
-    enable_glass(&dialog);
-    install_titlebar(&dialog, heading);
-    dialog.set_secondary_text(Some(body));
-    dialog.add_button("取消", gtk::ResponseType::Cancel);
-    dialog.add_button("继续", gtk::ResponseType::Accept);
+    dialog.set_default_size(440, -1);
+    dialog.set_resizable(false);
+    if destructive && let Some(button) = dialog.widget_for_response(gtk::ResponseType::Accept) {
+        button.style_context().remove_class("primary-action");
+        class(&button, "danger-action");
+    }
+    let (icon_name, ink) = if destructive {
+        ("trash-2", Ink::Danger)
+    } else {
+        ("shield", Ink::Accent)
+    };
+    dialog
+        .content_area()
+        .pack_start(&build_alert_body(icon_name, ink, body), true, true, 0);
     dialog.set_default_response(gtk::ResponseType::Cancel);
+    dialog.show_all();
     let accept = dialog.run() == gtk::ResponseType::Accept;
     dismiss(&dialog);
     accept

@@ -1,11 +1,12 @@
 use crate::{
-    dialogs::{self, CommandAction, ConnectionAction, SettingsAction},
+    dialogs::{self, CommandAction, ConnectionAction},
     file_backend,
     files::Files,
     model::{Bookmark, WorkspaceData, home_dir},
     monitors::{Monitor, Tool},
     profile::Profile,
     protocol::{self, Launch},
+    settings_view,
     terminal::Terminal,
     transport::{self, Endpoint},
     ui,
@@ -191,6 +192,11 @@ pub struct Workspace {
     data: RefCell<WorkspaceData>,
     theme: gtk::CssProvider,
     wallpaper: Wallpaper,
+    root_stack: gtk::Stack,
+    settings_host: gtk::Box,
+    window_rule: gtk::Separator,
+    settings_back: RefCell<Option<Rc<dyn Fn()>>>,
+    settings_section: RefCell<String>,
     sidebar: gtk::Box,
     tab_scroller: gtk::ScrolledWindow,
     strip_toggle: gtk::Button,
@@ -227,6 +233,8 @@ impl Workspace {
         window.set_size_request(720, 500);
         window.set_position(gtk::WindowPosition::Center);
         ui::class(&window, "misaki");
+        #[cfg(windows)]
+        crate::windows_frame::install(window.upcast_ref());
         window.set_icon(ui::mark(64).pixbuf().as_ref());
 
         let body = gtk::Paned::new(gtk::Orientation::Horizontal);
@@ -239,7 +247,7 @@ impl Workspace {
         sidebar.set_vexpand(true);
         ui::class(&sidebar, "sidebar");
         body.pack1(&sidebar, false, false);
-        body.set_position(256);
+        body.set_position(236);
 
         let side_strip = hbox(0);
         ui::class(&side_strip, "window-strip");
@@ -250,11 +258,16 @@ impl Workspace {
         let side_drag = window_drag_area(&window, &side_strip);
         sidebar.pack_start(&side_drag, false, false, 0);
 
-        let actions = hbox(0);
+        let actions = hbox(4);
         ui::class(&actions, "sidebar-actions");
-        ui::bounds(&actions, 0, 4, 0);
+        ui::bounds(&actions, 4, 8, 4);
+        let local_btn = ui::lucide_action("本地", "square-terminal", ui::Ink::Current);
+        local_btn.set_can_focus(false);
+        local_btn.set_tooltip_text(Some("新建本地终端 · Ctrl+Shift+T"));
+        ui::class(&local_btn, "sidebar-local");
         let new_host = shell_button("plus", "新建主机");
-        let new_group = shell_button("folder-open", "新建分组");
+        let new_group = shell_button("folder-plus", "新建分组");
+        actions.pack_start(&local_btn, false, false, 0);
         actions.pack_end(&new_group, false, false, 0);
         actions.pack_end(&new_host, false, false, 0);
         sidebar.pack_start(&actions, false, false, 0);
@@ -262,7 +275,7 @@ impl Workspace {
         let search = gtk::SearchEntry::new();
         search.set_width_chars(10);
         search.set_placeholder_text(Some("搜索主机或分组"));
-        ui::bounds(&search, 0, 8, 19);
+        ui::bounds(&search, 0, 8, 8);
         sidebar.pack_start(&search, false, false, 0);
         let connections = gtk::ListBox::new();
         connections.set_activate_on_single_click(false);
@@ -271,10 +284,14 @@ impl Workspace {
         ui::bounds(&conn_scroll, 0, 8, 4);
         conn_scroll.add(&connections);
         sidebar.pack_start(&conn_scroll, true, true, 0);
-        let settings_button = ui::lucide_action("设置", "settings", ui::Ink::Muted);
+        let settings_button = ui::lucide_action("设置", "settings", ui::Ink::Current);
+        settings_button.set_can_focus(false);
         ui::class(&settings_button, "sidebar-footer");
-        ui::bounds(&settings_button, 8, 8, 10);
+        ui::bounds(&settings_button, 4, 8, 8);
+        let footer_rule = gtk::Separator::new(gtk::Orientation::Horizontal);
+        ui::class(&footer_rule, "sidebar-rule");
         sidebar.pack_end(&settings_button, false, false, 0);
+        sidebar.pack_end(&footer_rule, false, false, 0);
 
         let main = vbox(0);
         main.set_hexpand(true);
@@ -297,10 +314,14 @@ impl Workspace {
             gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
         tab_scroller.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
         tab_scroller.set_overlay_scrolling(true);
-        let tab_row = hbox(6);
+        let tab_row = hbox(4);
         tab_scroller.add(&tab_row);
+        // ScrolledWindow's internal viewport intercepts button presses; attach drag directly.
+        ui::attach_window_drag(window.upcast_ref(), &tab_scroller, true);
+        if let Some(viewport) = tab_scroller.child() {
+            ui::attach_window_drag(window.upcast_ref(), &viewport, true);
+        }
         strip.pack_start(&tab_scroller, true, true, 0);
-
         let controls = hbox(2);
         ui::class(&controls, "window-controls");
         let minimize = shell_button("minus", "最小化");
@@ -379,7 +400,7 @@ impl Workspace {
         dock_body.set_vexpand(true);
         dock_scroll.add(&dock_body);
         dock.pack_start(&dock_scroll, true, true, 0);
-        let rail_widget = vbox(3);
+        let rail_widget = vbox(5);
         ui::class(&rail_widget, "rail");
         rail_widget.set_width_request(40);
         rail_widget.set_valign(gtk::Align::Fill);
@@ -398,7 +419,8 @@ impl Workspace {
             let b = gtk::Button::new();
             ui::class(&b, "rail-button");
             b.set_focus_on_click(false);
-            b.add(&ui::lucide(kind.icon(), 18, ui::Ink::Text));
+            b.set_can_focus(false);
+            b.add(&ui::lucide(kind.icon(), 16, ui::Ink::Current));
             b.set_tooltip_text(Some(kind.label()));
             if let Some(accessible) = b.accessible() {
                 accessible.set_name(kind.label());
@@ -409,20 +431,34 @@ impl Workspace {
         content.pack_end(&rail_widget, false, false, 0);
 
         window.connect_button_press_event(|window, event| {
-            if resize_from_edge(window, event) {
+            if ui::resize_from_edge(window.upcast_ref(), event) {
                 glib::Propagation::Stop
             } else {
                 glib::Propagation::Proceed
             }
         });
+        let root_stack = gtk::Stack::new();
+        root_stack.set_transition_type(gtk::StackTransitionType::None);
+        root_stack.set_hhomogeneous(false);
+        root_stack.set_vhomogeneous(false);
+        root_stack.set_hexpand(true);
+        root_stack.set_vexpand(true);
+        root_stack.add_named(&body, "workspace");
+        let settings_host = vbox(0);
+        settings_host.set_hexpand(true);
+        settings_host.set_vexpand(true);
+        root_stack.add_named(&settings_host, "settings");
+        root_stack.set_visible_child_name("workspace");
 
-        let wallpaper = Wallpaper::new(&body);
+        let wallpaper = Wallpaper::new(&root_stack);
         // Draw a single rule over both strips and the draggable pane handle.
-        let rule = gtk::Separator::new(gtk::Orientation::Horizontal);
-        ui::class(&rule, "window-rule");
-        wallpaper.widget().add_overlay(&rule);
-        wallpaper.widget().set_overlay_pass_through(&rule, true);
-        let rule = rule.downgrade();
+        let window_rule = gtk::Separator::new(gtk::Orientation::Horizontal);
+        ui::class(&window_rule, "window-rule");
+        wallpaper.widget().add_overlay(&window_rule);
+        wallpaper
+            .widget()
+            .set_overlay_pass_through(&window_rule, true);
+        let rule = window_rule.downgrade();
         let strip = work_drag.downgrade();
         wallpaper
             .widget()
@@ -443,6 +479,11 @@ impl Workspace {
             profile,
             theme,
             wallpaper,
+            root_stack,
+            settings_host,
+            window_rule,
+            settings_back: RefCell::new(None),
+            settings_section: RefCell::new("appearance".into()),
             sidebar,
             tab_scroller,
             strip_toggle: strip_toggle.clone(),
@@ -555,15 +596,10 @@ impl Workspace {
             glib::Propagation::Proceed
         });
 
-        for button in [open_local, add_tab] {
+        for button in [open_local, add_tab, local_btn] {
             workspace.clicked(&button, |w| w.open_local());
         }
-        let weak = Rc::downgrade(&workspace);
-        settings_button.connect_clicked(move |button| {
-            if let Some(w) = weak.upgrade() {
-                w.settings(button);
-            }
-        });
+        workspace.clicked(&settings_button, |w| w.open_settings(None));
         workspace.clicked(&new_group, |w| w.new_group());
         workspace.clicked(&new_host, |w| w.edit_connection(None));
         workspace.clicked(&side_toggle, |w| w.toggle_sidebar());
@@ -659,13 +695,31 @@ impl Workspace {
                 t.paste();
             }
         });
+        workspace.bind_action(app, "open-settings", &["<Primary>comma"], |w| {
+            if w.is_settings_open() {
+                w.trigger_settings_back();
+            } else {
+                w.open_settings(None);
+            }
+        });
+        let weak = Rc::downgrade(&workspace);
+        workspace.window.connect_key_press_event(move |_, event| {
+            if event.keyval() == gdk::keys::constants::Escape
+                && let Some(w) = weak.upgrade()
+                && w.is_settings_open()
+            {
+                w.trigger_settings_back();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
         workspace.rebuild_connections();
         workspace.update_tab_strip();
         workspace.dock.show_all();
         workspace.dock.hide();
         workspace.dock.set_no_show_all(true);
         workspace.window.show_all();
-        workspace.apply_settings();
+        workspace.apply_settings(false);
         let weak = Rc::downgrade(&workspace);
         workspace.window.connect_delete_event(move |_, _| {
             if let Some(w) = weak.upgrade() {
@@ -772,19 +826,31 @@ impl Workspace {
         app.set_accels_for_action(&format!("win.{name}"), keys);
     }
 
-    fn apply_settings(self: &Rc<Self>) {
+    fn apply_settings(self: &Rc<Self>, report_wallpaper_error: bool) {
         let settings = self.data.borrow();
         let appearance = &settings.appearance;
         ui::set_theme(&self.theme, appearance.light);
+        #[cfg(windows)]
+        crate::windows_frame::update_border(self.window.upcast_ref());
         self.sidebar.set_visible(!settings.sidebar_hidden);
         self.sync_strip_toggle();
         let proxy = settings
             .enable_global_proxy
             .then_some(settings.proxy.as_str());
         let weak = Rc::downgrade(self);
-        self.wallpaper.apply(appearance, proxy, move |_result| {
-            if let Some(w) = weak.upgrade() {
-                w.update_terminal_appearance();
+        self.wallpaper.apply(appearance, proxy, move |result| {
+            let Some(w) = weak.upgrade() else {
+                return;
+            };
+            match result {
+                Ok(()) => w.update_terminal_appearance(),
+                Err(error) if report_wallpaper_error => ui::message(
+                    &w.window,
+                    "无法加载背景图片",
+                    &ui::error_chain(&error),
+                    gtk::MessageType::Error,
+                ),
+                Err(error) => eprintln!("Miter: 无法加载背景图片：{error:#}"),
             }
         });
         drop(settings);
@@ -808,10 +874,14 @@ impl Workspace {
 
     fn update_terminal_appearance(&self) {
         let data = self.data.borrow();
+        #[cfg(not(windows))]
         let wallpaper = self.wallpaper.is_visible();
         for session in self.sessions.borrow().iter() {
             if let Some(term) = &session.terminal {
+                #[cfg(not(windows))]
                 term.apply(&data.appearance, wallpaper);
+                #[cfg(windows)]
+                term.apply(&data.appearance);
             }
         }
     }
@@ -843,59 +913,122 @@ impl Workspace {
         }
     }
 
-    fn settings(self: &Rc<Self>, trigger: &gtk::Button) {
+    fn is_settings_open(&self) -> bool {
+        self.root_stack.visible_child_name().as_deref() == Some("settings")
+    }
+
+    fn trigger_settings_back(&self) {
+        let back = self.settings_back.borrow().clone();
+        if let Some(back) = back {
+            back();
+        }
+    }
+
+    fn open_settings(self: &Rc<Self>, section: Option<&str>) {
+        if let Some(id) = section {
+            self.settings_section.replace(id.to_string());
+        }
+        for child in self.settings_host.children() {
+            self.settings_host.remove(&child);
+        }
         let current = self.data.borrow().clone();
-        match dialogs::settings(
+        let active_tab = self.settings_section.borrow().clone();
+        let weak_apply = Rc::downgrade(self);
+        let weak_import = Rc::downgrade(self);
+        let weak_export = Rc::downgrade(self);
+        let weak_close = Rc::downgrade(self);
+        let weak_reset = Rc::downgrade(self);
+        let built = settings_view::build(
             &self.window,
             &current,
             self.profile.directory(),
             &self.wallpaper,
-        ) {
-            Some(SettingsAction::Apply(draft)) => {
-                let refresh_files = current.show_hidden != draft.show_hidden;
-                if self.update_profile(*draft) {
-                    if refresh_files {
-                        self.reset_file_panes();
+            Some(&active_tab),
+            settings_view::Callbacks {
+                on_apply: Rc::new(move |draft| {
+                    let Some(w) = weak_apply.upgrade() else {
+                        return false;
+                    };
+                    let refresh_files = w.data.borrow().show_hidden != draft.show_hidden;
+                    if w.update_profile(draft) {
+                        if refresh_files {
+                            w.reset_file_panes();
+                        }
+                        w.apply_settings(true);
+                        true
+                    } else {
+                        false
                     }
-                    self.apply_settings();
-                }
-            }
-            Some(SettingsAction::Import) => self.import(),
-            Some(SettingsAction::Export) => {
-                if let Some((path, password)) = dialogs::export_credentials(&self.window) {
-                    let data = self.data.borrow().clone();
-                    let weak = Rc::downgrade(self);
-                    ui::background_work(
-                        move || crate::profile::export_backup(&path, &data, &password),
-                        move |result| {
-                            let Some(workspace) = weak.upgrade() else {
-                                return;
-                            };
-                            match result {
-                                Ok(()) => (),
-                                Err(error) => ui::message(
-                                    &workspace.window,
-                                    "导出失败",
-                                    &ui::error_chain(&error),
-                                    gtk::MessageType::Error,
-                                ),
-                            }
-                        },
-                    );
-                }
-            }
-            None => (),
+                }),
+                on_import: Rc::new(move || {
+                    if let Some(w) = weak_import.upgrade() {
+                        w.import();
+                    }
+                }),
+                on_export: Rc::new(move || {
+                    if let Some(w) = weak_export.upgrade() {
+                        w.export_backup();
+                    }
+                }),
+                on_close: Rc::new(move || {
+                    if let Some(w) = weak_close.upgrade() {
+                        w.close_settings();
+                    }
+                }),
+                on_reset: Rc::new(move |tab| {
+                    if let Some(w) = weak_reset.upgrade() {
+                        w.open_settings(Some(tab));
+                    }
+                }),
+            },
+        );
+        self.settings_back.replace(Some(built.back));
+        self.settings_host.pack_start(&built.widget, true, true, 0);
+        self.settings_host.show_all();
+        self.window_rule.hide();
+        self.root_stack.set_visible_child_name("settings");
+    }
+
+    fn close_settings(self: &Rc<Self>) {
+        self.root_stack.set_visible_child_name("workspace");
+        self.window_rule.show();
+        self.settings_back.take();
+        for child in self.settings_host.children() {
+            self.settings_host.remove(&child);
         }
-        // Set the parent's focus even if the window manager has not yet
-        // reactivated it. Keep any mapped input or list already focused.
-        if self
-            .window
-            .focused_widget()
-            .is_none_or(|focus| focus == *trigger || !focus.is_mapped() || !focus.is_sensitive())
-            && let Some(session) = self.current()
+        if let Some(session) = self.current()
             && session.page.is_mapped()
         {
-            session.focus_now();
+            session.focus();
+        }
+    }
+
+    fn export_backup(self: &Rc<Self>) {
+        if let Some((path, password)) = dialogs::export_credentials(&self.window) {
+            let data = self.data.borrow().clone();
+            let weak = Rc::downgrade(self);
+            ui::background_work(
+                move || crate::profile::export_backup(&path, &data, &password),
+                move |result| {
+                    let Some(workspace) = weak.upgrade() else {
+                        return;
+                    };
+                    match result {
+                        Ok(()) => ui::message(
+                            &workspace.window,
+                            "备份已导出",
+                            "加密备份已成功保存。",
+                            gtk::MessageType::Info,
+                        ),
+                        Err(error) => ui::message(
+                            &workspace.window,
+                            "导出失败",
+                            &ui::error_chain(&error),
+                            gtk::MessageType::Error,
+                        ),
+                    }
+                },
+            );
         }
     }
 
@@ -934,7 +1067,10 @@ impl Workspace {
                         if commands_changed {
                             w.reset_commands_pane();
                         }
-                        w.apply_settings();
+                        w.apply_settings(true);
+                        if w.is_settings_open() {
+                            w.open_settings(None);
+                        }
                     }
                 }
                 Err(error) => ui::message(
@@ -1090,7 +1226,7 @@ impl Workspace {
                 for bookmark in items {
                     let row = gtk::ListBoxRow::new();
                     ui::class(&row, "connection-row");
-                    let content = hbox(12);
+                    let content = hbox(9);
                     content.pack_start(
                         &bookmark_icon(bookmark, self.profile.directory()),
                         false,
@@ -1509,13 +1645,20 @@ impl Workspace {
         let key = self.next_key.get();
         self.next_key.set(key + 1);
         let page = vbox(0);
-        let bar = hbox(10);
+        let bar = hbox(8);
+        bar.set_valign(gtk::Align::Center);
         let protocol = bookmark.protocol().to_uppercase();
-        bar.pack_start(&ui::text(&protocol, "session-tag"), false, false, 0);
-        let identity = vbox(2);
-        identity.pack_start(&ui::narrow(bookmark.label(), "heading"), false, false, 0);
-        let subtitle = ui::narrow(&bookmark.detail(), "compact-muted");
-        identity.pack_start(&subtitle, false, false, 0);
+        let tag = ui::text(&protocol, "session-tag");
+        tag.set_valign(gtk::Align::Center);
+        bar.pack_start(&tag, false, false, 0);
+        let identity = hbox(8);
+        identity.set_valign(gtk::Align::Center);
+        identity.pack_start(&ui::narrow(bookmark.label(), "term-title"), false, false, 0);
+        let detail = bookmark.detail();
+        if detail != bookmark.label() {
+            let subtitle = ui::narrow(&detail, "term-detail");
+            identity.pack_start(&subtitle, true, true, 0);
+        }
         bar.pack_start(&identity, true, true, 0);
         let badge = ui::text(
             if spawn.is_some() {
@@ -1525,6 +1668,7 @@ impl Workspace {
             },
             "session-status",
         );
+        badge.set_valign(gtk::Align::Center);
         bar.pack_start(&badge, false, false, 0);
         let measured = matches!(&endpoint, Endpoint::Ssh(_));
         let latency_kind = if bookmark.protocol() == "sftp" || bookmark.enable_ssh == Some(false) {
@@ -1533,6 +1677,7 @@ impl Workspace {
             "SSH"
         };
         let latency = ui::text("", "session-latency");
+        latency.set_valign(gtk::Align::Center);
         latency.set_no_show_all(true);
         if measured {
             latency.set_text(&format!("{latency_kind} —"));
@@ -1544,8 +1689,10 @@ impl Workspace {
             latency.hide();
         }
         bar.pack_start(&latency, false, false, 0);
-        let find = ui::lucide_button("search", "查找终端文本 · Ctrl+Shift+F");
+        let find = ui::lucide_button_sized("search", "查找终端文本 · Ctrl+Shift+F", 15);
         find.set_focus_on_click(false);
+        find.set_can_focus(false);
+        find.set_valign(gtk::Align::Center);
         if spawn.is_some() {
             bar.pack_end(&find, false, false, 0);
         }
@@ -1572,12 +1719,21 @@ impl Workspace {
         search.hide();
         search.set_no_show_all(true);
 
-        let terminal = spawn
-            .as_ref()
-            .map(|_| Terminal::new(&appearance, self.wallpaper.is_visible()));
+        let terminal = spawn.as_ref().map(|_| {
+            #[cfg(windows)]
+            {
+                Terminal::new(
+                    &appearance,
+                    self.wallpaper.for_terminal(),
+                    self.profile.directory().join("terminal-webview"),
+                )
+            }
+            #[cfg(not(windows))]
+            Terminal::new(&appearance, self.wallpaper.is_visible())
+        });
         let body = vbox(0);
         ui::class(&body, "term-body");
-        ui::bounds(&body, 0, 8, 8);
+        ui::bounds(&body, 0, 0, 0);
         if let Some(t) = &terminal {
             body.set_vexpand(true);
             page.pack_start(&search, false, false, 0);
@@ -1600,11 +1756,30 @@ impl Workspace {
         }
         page.pack_start(&body, true, true, 0);
         let tab = hbox(1);
-        let choose = ui::action(bookmark.label(), ui::protocol_icon(bookmark.protocol()));
-        choose.set_tooltip_text(Some(bookmark.label()));
+        tab.set_valign(gtk::Align::Center);
+        let choose = gtk::Button::new();
         choose.set_focus_on_click(false);
-        let close = ui::lucide_button("x", "关闭此标签");
+        choose.set_can_focus(false);
+        let choose_row = hbox(6);
+        choose_row.pack_start(
+            &ui::lucide(
+                ui::protocol_lucide(bookmark.protocol()),
+                14,
+                ui::Ink::Current,
+            ),
+            false,
+            false,
+            0,
+        );
+        let tab_label = ui::narrow(bookmark.label(), "tab-label");
+        tab_label.set_max_width_chars(18);
+        choose_row.pack_start(&tab_label, false, false, 0);
+        choose.add(&choose_row);
+        choose.set_tooltip_text(Some(bookmark.label()));
+        let close = ui::lucide_button_sized("x", "关闭此标签", 12);
         close.set_focus_on_click(false);
+        close.set_can_focus(false);
+        close.set_valign(gtk::Align::Center);
         ui::class(&close, "tab-close");
         ui::class(&tab, "tab-chip");
         tab.pack_start(&choose, false, false, 0);
@@ -1696,18 +1871,21 @@ impl Workspace {
                     s.close_search();
                 }
             });
-            let weak = Rc::downgrade(&session);
-            terminal
-                .widget()
-                .connect_button_press_event(move |_, event| {
-                    if event.button() != 3 {
-                        return glib::Propagation::Proceed;
-                    }
-                    if let Some(s) = weak.upgrade() {
-                        terminal_menu(&s, event);
-                    }
-                    glib::Propagation::Stop
-                });
+            #[cfg(not(windows))]
+            {
+                let weak = Rc::downgrade(&session);
+                terminal
+                    .widget()
+                    .connect_button_press_event(move |_, event| {
+                        if event.button() != 3 {
+                            return glib::Propagation::Proceed;
+                        }
+                        if let Some(s) = weak.upgrade() {
+                            terminal_menu(&s, event);
+                        }
+                        glib::Propagation::Stop
+                    });
+            }
             let weak = Rc::downgrade(&session);
             terminal.on_exit(move |status| {
                 if let Some(s) = weak.upgrade() {
@@ -1911,21 +2089,24 @@ impl Workspace {
 
     fn commands_pane(self: &Rc<Self>) -> gtk::Box {
         let commands = self.data.borrow().quick_commands.clone();
-        let root = vbox(8);
+        let root = vbox(10);
         ui::class(&root, "tool-panel");
-        ui::bounds(&root, 9, 10, 9);
+        ui::bounds(&root, 10, 12, 10);
         let (header, _subtitle) = ui::panel_header(
             "terminal",
             "命令片段",
             &format!("{} 条命令", commands.len()),
         );
+        let close = ui::lucide_button("x", "关闭工具面板");
+        close.set_action_name(Some("win.close-dock"));
         let reload = ui::lucide_button("refresh-cw", "重新载入");
-        let add = ui::lucide_button("plus", "新建命令片段");
+        let add = ui::lucide_button("plus", "管理命令片段");
+        header.pack_end(&close, false, false, 0);
         header.pack_end(&add, false, false, 0);
         header.pack_end(&reload, false, false, 0);
         root.pack_start(&header, false, false, 0);
         let search = gtk::SearchEntry::new();
-        search.set_placeholder_text(Some("搜索片段…"));
+        search.set_placeholder_text(Some("搜索命令片段…"));
         root.pack_start(&search, false, false, 0);
         let list = gtk::ListBox::new();
         list.set_selection_mode(gtk::SelectionMode::None);
@@ -1939,18 +2120,27 @@ impl Workspace {
             for item in &commands {
                 let row = gtk::ListBoxRow::new();
                 ui::class(&row, "snippet-row");
-                let content = hbox(9);
-                ui::bounds(&content, 9, 11, 9);
-                let glyph = ui::lucide("file", 15, ui::Ink::Muted);
-                content.pack_start(&glyph, false, false, 0);
+                let content = hbox(10);
+                ui::bounds(&content, 8, 10, 8);
+                let badge = vbox(0);
+                ui::class(&badge, "snippet-badge");
+                badge.set_valign(gtk::Align::Center);
+                badge.add(&ui::lucide("terminal", 13, ui::Ink::Muted));
+                content.pack_start(&badge, false, false, 0);
                 let copy = vbox(3);
                 copy.pack_start(&ui::narrow(&item.name, "snippet-title"), false, false, 0);
                 let command = ui::narrow(&item.command, "snippet-command");
                 command.set_max_width_chars(42);
                 copy.pack_start(&command, false, false, 0);
                 content.pack_start(&copy, true, true, 0);
+                let run_cue = ui::lucide("play", 12, ui::Ink::Muted);
+                run_cue.set_valign(gtk::Align::Center);
+                content.pack_end(&run_cue, false, false, 0);
                 row.add(&content);
-                row.set_tooltip_text(Some(&format!("{}: {}", item.name, item.command)));
+                row.set_tooltip_text(Some(&format!(
+                    "点击发送到当前终端\n{}: {}",
+                    item.name, item.command
+                )));
                 list.add(&row);
             }
             let scrolled = ui::scrolled();
@@ -2139,11 +2329,15 @@ impl Workspace {
 
 fn bookmark_icon(bookmark: &Bookmark, directory: &std::path::Path) -> gtk::Widget {
     if !bookmark.icon.is_empty()
-        && let Some(icon) = ui::host_icon(&bookmark.icon, 22, directory)
+        && let Some(icon) = ui::host_icon(&bookmark.icon, 18, directory)
     {
         return ui::icon_tile(&icon).upcast();
     }
-    let icon = ui::icon(ui::protocol_icon(bookmark.protocol()), 15);
+    let icon = ui::lucide(
+        ui::protocol_lucide(bookmark.protocol()),
+        14,
+        ui::Ink::Current,
+    );
     let tile = ui::icon_tile(&icon);
     ui::class(&tile, "connection-avatar");
     tile.upcast()
@@ -2165,6 +2359,7 @@ fn copy_text(value: &str) {
     gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD).set_text(value);
 }
 
+#[cfg(not(windows))]
 fn terminal_menu(session: &Rc<Session>, event: &gdk::EventButton) {
     let menu = gtk::Menu::new();
     for (label, action) in [("复制", 0), ("粘贴", 1), ("全选", 2), ("查找", 3)] {
@@ -2204,90 +2399,49 @@ fn vbox(spacing: i32) -> gtk::Box {
 }
 
 fn shell_button(icon: &str, label: &str) -> gtk::Button {
-    let button = ui::lucide_button_sized(icon, label, 22);
+    let button = ui::lucide_button_sized(icon, label, 16);
     ui::class(&button, "shell-icon");
     button.set_valign(gtk::Align::Center);
     button.set_focus_on_click(false);
+    button.set_can_focus(false);
     button
 }
 
 fn window_drag_area(window: &gtk::ApplicationWindow, strip: &gtk::Box) -> gtk::EventBox {
     let area = gtk::EventBox::new();
     area.set_visible_window(false);
-    area.add_events(gdk::EventMask::BUTTON_PRESS_MASK);
     area.add(strip);
-    let window = window.downgrade();
-    area.connect_button_press_event(move |_, event| {
-        if event.button() != 1 || event.event_type() != gdk::EventType::ButtonPress {
-            return glib::Propagation::Proceed;
-        }
-        if let Some(window) = window.upgrade() {
-            if !resize_from_edge(&window, event) {
-                let (x, y) = event.root();
-                window.begin_move_drag(1, x as i32, y as i32, event.time());
-            }
-            return glib::Propagation::Stop;
-        }
-        glib::Propagation::Proceed
-    });
+    ui::attach_window_drag(window.upcast_ref(), &area, true);
     area
-}
-
-fn resize_from_edge(window: &gtk::ApplicationWindow, event: &gdk::EventButton) -> bool {
-    if event.button() != 1 || window.is_maximized() {
-        return false;
-    }
-    let Some(surface) = window.window() else {
-        return false;
-    };
-    let (left, top) = surface.root_coords(0, 0);
-    let (root_x, root_y) = event.root();
-    let x = root_x as i32 - left;
-    let y = root_y as i32 - top;
-    let edge = match (
-        x <= 6,
-        x >= window.allocated_width() - 6,
-        y <= 6,
-        y >= window.allocated_height() - 6,
-    ) {
-        (true, _, true, _) => gdk::WindowEdge::NorthWest,
-        (_, true, true, _) => gdk::WindowEdge::NorthEast,
-        (true, _, _, true) => gdk::WindowEdge::SouthWest,
-        (_, true, _, true) => gdk::WindowEdge::SouthEast,
-        (true, _, _, _) => gdk::WindowEdge::West,
-        (_, true, _, _) => gdk::WindowEdge::East,
-        (_, _, true, _) => gdk::WindowEdge::North,
-        (_, _, _, true) => gdk::WindowEdge::South,
-        _ => return false,
-    };
-    window.begin_resize_drag(edge, 1, root_x as i32, root_y as i32, event.time());
-    true
 }
 
 fn welcome_view() -> (gtk::Overlay, gtk::Button) {
     let view = gtk::Overlay::new();
     let content = vbox(0);
+    let logo = ui::mark(44);
+    logo.set_halign(gtk::Align::Center);
+    logo.set_margin_bottom(12);
     let title = ui::text("Miter", "welcome-title");
-    let subtitle = ui::text("ssh客户端", "welcome-subtitle");
+    let subtitle = ui::text("SSH 客户端", "welcome-subtitle");
     title.set_xalign(0.5);
     subtitle.set_xalign(0.5);
+    content.pack_start(&logo, false, false, 0);
     content.pack_start(&title, false, false, 0);
     content.pack_start(&subtitle, false, false, 0);
-    let local = gtk::Button::with_label("本地终端");
+    let local = ui::lucide_action("本地终端", "square-terminal", ui::Ink::Current);
     ui::class(&local, "welcome-local");
     local.set_halign(gtk::Align::Center);
-    local.set_margin_top(24);
+    local.set_margin_top(22);
     local.set_tooltip_text(Some("新建本地终端 · Ctrl+Shift+T"));
     content.pack_start(&local, false, false, 0);
     view.add_overlay(&content);
     view.connect_get_child_position(|view, child| {
-        // The reference places the group above and slightly left of the work area's centre.
         let width = view.allocated_width();
         let height = view.allocated_height();
         let w = child.preferred_width().1.min(width);
         let h = child.preferred_height().1.min(height);
-        let x = (width * 45 / 100 - w / 2).clamp(0, width - w);
-        let y = (height * 44 / 100 - h / 2).clamp(0, height - h);
+        let x = (width * 48 / 100 - w / 2).clamp(0, width - w);
+        let y = (height * 45 / 100 - h / 2).clamp(0, height - h);
         Some(gdk::Rectangle::new(x, y, w, h))
     });
     (view, local)

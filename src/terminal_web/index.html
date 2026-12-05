@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Miter Terminal</title>
+    <link rel="stylesheet" href="/vendor/xterm.css">
+    <link rel="stylesheet" href="/terminal.css">
+    <script defer src="/vendor/xterm.js"></script>
+    <script defer src="/vendor/addon-fit.js"></script>
+    <script defer src="/vendor/addon-search.js"></script>
+    <script defer src="/vendor/addon-unicode11.js"></script>
+    <script defer src="/terminal.js"></script>
+</head>
+<body>
+    <div id="wallpaper" aria-hidden="true" hidden></div>
+    <div id="terminal" aria-label="终端"></div>
+    <div id="menu" role="menu" aria-label="终端操作" hidden>
+        <button type="button" role="menuitem" data-action="copy">复制</button>
+        <button type="button" role="menuitem" data-action="paste">粘贴</button>
+        <button type="button" role="menuitem" data-action="selectAll">全选</button>
+        <button type="button" role="menuitem" data-action="find">查找</button>
+    </div>
+</body>
+</html>
