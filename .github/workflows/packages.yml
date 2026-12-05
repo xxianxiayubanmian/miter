@@ -248,9 +248,9 @@ jobs:
 
           下载后可使用 \`SHA256SUMS\` 校验安装包完整性。
           EOF
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" release-assets/* --clobber
-            gh release edit "$tag" --title "Miter ${version}" --notes-file release-notes.md
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$tag" --title "Miter ${version}" --notes-file release-notes.md --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$tag" release-assets/* --title "Miter ${version}" --notes-file release-notes.md --verify-tag
+            gh release create "$tag" release-assets/* --title "Miter ${version}" --notes-file release-notes.md --verify-tag --repo "$GITHUB_REPOSITORY"
           fi
