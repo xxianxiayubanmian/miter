@@ -1,0 +1,10 @@
+Bundled from the following unmodified npm distribution files:
+
+@xterm/xterm 6.0.0 (MIT), lib/xterm.js and css/xterm.css
+@xterm/addon-fit 0.11.0 (MIT), lib/addon-fit.js
+@xterm/addon-search 0.16.0 (MIT), lib/addon-search.js
+@xterm/addon-unicode11 0.9.0 (MIT), lib/addon-unicode11.js
+@fontsource/cascadia-code 5.3.0 (SIL OFL), Latin normal 400 and 700 WOFF2
+
+See https://github.com/xtermjs/xterm.js and https://github.com/microsoft/cascadia-code.
+No Termark code or assets are included.

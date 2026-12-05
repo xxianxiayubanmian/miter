@@ -81,8 +81,8 @@ pub(crate) struct CliPage {
 }
 
 pub(crate) fn page(enabled: bool) -> CliPage {
-    let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    ui::bounds(&body, 22, 22, 22);
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 14);
+    ui::bounds(&body, 18, 20, 18);
 
     let access = grid();
     ui::section(&access, 0, "外部访问");
@@ -110,28 +110,22 @@ pub(crate) fn page(enabled: bool) -> CliPage {
     let skill_actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let refresh = gtk::Button::with_label("检查状态");
     let copy = gtk::Button::with_label("复制技能内容");
+    refresh.set_can_focus(false);
+    copy.set_can_focus(false);
+    ui::class(&refresh, "settings-action-btn");
+    ui::class(&copy, "settings-action-btn");
     skill_actions.pack_start(&ui::text("Agent Skills", "section-kicker"), true, true, 0);
     skill_actions.pack_start(&refresh, false, false, 0);
     skill_actions.pack_start(&copy, false, false, 0);
     skills.attach(&skill_actions, 0, 0, 2, 1);
     let skill_notice = wrapping("安装技能不会开启 CLI 或修改 Shell 配置。", "tool-secondary");
     skills.attach(&skill_notice, 0, 1, 2, 1);
-
     let target_rows = gtk::Box::new(gtk::Orientation::Vertical, 8);
     let mut rows = Vec::new();
     let targets = targets();
-    for (index, target) in targets.into_iter().enumerate() {
-        if index > 0 {
-            target_rows.pack_start(
-                &gtk::Separator::new(gtk::Orientation::Horizontal),
-                false,
-                false,
-                0,
-            );
-        }
+    for target in targets {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        row.set_margin_top(2);
-        row.set_margin_bottom(2);
+        ui::class(&row, "settings-list-row");
         let info = gtk::Box::new(gtk::Orientation::Vertical, 3);
         let heading = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         heading.pack_start(&ui::text(target.name, "field-label"), false, false, 0);
@@ -145,8 +139,13 @@ pub(crate) fn page(enabled: bool) -> CliPage {
         let status = wrapping("", "tool-secondary");
         info.pack_start(&status, false, false, 0);
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        actions.set_valign(gtk::Align::Center);
         let install = gtk::Button::new();
         let remove = gtk::Button::with_label("移除");
+        install.set_can_focus(false);
+        remove.set_can_focus(false);
+        ui::class(&install, "settings-action-btn");
+        ui::class(&remove, "settings-action-btn");
         if let Some(accessible) = install.accessible() {
             accessible.set_name(&format!("安装 {} 技能", target.name));
         }
@@ -347,9 +346,15 @@ fn update_path_command(
             location.set_text(&format!("命令：{}", info.command_path.display()));
             binary.set_text(&format!("程序：{}", info.binary_path.display()));
             let message = if info.conflict {
-                "目标路径已被其他文件或链接占用，不会覆盖。".into()
+                if cfg!(windows) {
+                    "PATH 中已有其他 miter 命令，不会覆盖。".into()
+                } else {
+                    "目标路径已被其他文件或链接占用，不会覆盖。".into()
+                }
             } else if info.stale || (info.installed && !info.binary_installed) {
-                "启动链接需要修复。".into()
+                "命令状态需要修复。".into()
+            } else if info.installed && !info.in_path && cfg!(windows) {
+                "已加入当前用户 PATH。请打开新的终端运行 miter。".into()
             } else if info.installed && !info.in_path {
                 format!(
                     "已安装。当前 PATH 未包含 {}；请在 Shell 配置中加入该目录。",
@@ -358,7 +363,11 @@ fn update_path_command(
             } else if info.installed {
                 "已安装，可运行 miter。".into()
             } else {
-                "未安装。只修改用户目录下的 miter 链接，不修改 Shell 配置。".into()
+                if cfg!(windows) {
+                    "未安装。点击后将程序目录加入当前用户 PATH，不移动程序文件。".into()
+                } else {
+                    "未安装。只修改用户目录下的 miter 链接，不修改 Shell 配置。".into()
+                }
             };
             status.set_text(&message);
             install.set_label(

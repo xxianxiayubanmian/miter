@@ -51,10 +51,9 @@ pub struct HistoryPane {
 
 impl HistoryPane {
     pub(super) fn new(endpoint: Endpoint) -> Rc<Self> {
-        let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
         ui::class(&root, "tool-panel");
-        ui::bounds(&root, 9, 10, 9);
-
+        ui::bounds(&root, 10, 12, 10);
         let (header, subtitle, refresh_button) = heading(Tool::History, "读取 Shell 历史…");
         root.pack_start(&header, false, false, 0);
         let filter = gtk::SearchEntry::new();
@@ -232,12 +231,27 @@ impl HistoryPane {
 
 fn local_history() -> String {
     let mut output = String::new();
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(home_dir);
+    #[cfg(not(windows))]
     let home = home_dir();
-    for path in [
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut paths = vec![
         home.join(".bash_history"),
         home.join(".zsh_history"),
         home.join(".local/share/fish/fish_history"),
-    ] {
+    ];
+    // PowerShell keeps an unformatted, one-command-per-line history file.
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        paths.push(
+            std::path::PathBuf::from(appdata)
+                .join("Microsoft/Windows/PowerShell/PSReadLine/ConsoleHost_history.txt"),
+        );
+    }
+    for path in paths {
         let Ok(bytes) = fs::read(&path) else {
             continue;
         };

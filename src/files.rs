@@ -126,8 +126,7 @@ impl Browser {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
         root.set_vexpand(true);
         root.set_hexpand(true);
-        ui::bounds(&root, 8, 10, 8);
-
+        ui::bounds(&root, 8, 12, 10);
         // Path bar ---------------------------------------------------------
         let path_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         ui::class(&path_bar, "path-bar");
@@ -183,7 +182,7 @@ impl Browser {
         ui::class(&eye, "file-toggle");
         let rule = gtk::Separator::new(gtk::Orientation::Vertical);
         ui::class(&rule, "file-divider");
-        let mkdir = ui::lucide_button("plus", "在当前目录新建文件夹");
+        let mkdir = ui::lucide_button("folder-plus", "在当前目录新建文件夹");
         let rename = ui::lucide_button("pencil", "重命名所选项目");
         let delete = ui::lucide_button("trash-2", "删除所选项目");
         ui::class(&delete, "file-delete");
@@ -560,7 +559,7 @@ impl Browser {
             let weak = Rc::downgrade(browser);
             browser.bookmark.connect_clicked(move |_| {
                 if let Some(browser) = weak.upgrade() {
-                    let path = browser.current.borrow().to_string_lossy().into_owned();
+                    let path = display_path(&browser.current.borrow());
                     gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).set_text(&path);
                     browser.set_status("已复制当前路径", false);
                 }
@@ -619,7 +618,9 @@ impl Browser {
             wire_click(button, browser, |browser| {
                 if let Some(name) = prompt_text(&browser.window, "新建文本文件", "文件名", "")
                 {
-                    let path = file_backend::child_path(&browser.current.borrow(), &name);
+                    let path = browser
+                        .backend
+                        .target_path(&browser.current.borrow(), &name);
                     match path {
                         Ok(path) => browser.edit_text(path, None),
                         Err(error) => browser.set_status(&error.to_string(), true),
@@ -798,7 +799,7 @@ impl Browser {
     }
 
     fn update_path_ui(self: &Rc<Self>) {
-        let display = self.current.borrow().to_string_lossy().into_owned();
+        let display = display_path(&self.current.borrow());
         self.path_entry.set_text(&display);
         self.rebuild_crumbs();
     }
@@ -809,13 +810,29 @@ impl Browser {
         }
         let path = self.current.borrow().clone();
         let mut segments: Vec<(String, PathBuf)> = Vec::new();
-        if path.is_absolute() {
-            let mut accumulated = PathBuf::from("/");
-            segments.push(("/".to_string(), accumulated.clone()));
+        let text = path.to_string_lossy();
+        if !self.is_local && text.starts_with('/') {
+            let mut accumulated = String::from("/");
+            segments.push(("/".into(), PathBuf::from(&accumulated)));
+            for part in text.split('/').filter(|part| !part.is_empty()) {
+                if accumulated != "/" {
+                    accumulated.push('/');
+                }
+                accumulated.push_str(part);
+                segments.push((part.into(), PathBuf::from(&accumulated)));
+            }
+        } else if self.is_local && path.is_absolute() {
+            let mut accumulated = PathBuf::new();
             for component in path.components() {
-                if let Component::Normal(part) = component {
-                    accumulated.push(part);
-                    segments.push((part.to_string_lossy().into_owned(), accumulated.clone()));
+                accumulated.push(component.as_os_str());
+                match component {
+                    Component::RootDir => {
+                        segments.push((display_path(&accumulated), accumulated.clone()))
+                    }
+                    Component::Normal(part) => {
+                        segments.push((part.to_string_lossy().into_owned(), accumulated.clone()))
+                    }
+                    _ => (),
                 }
             }
         } else {
@@ -839,7 +856,7 @@ impl Browser {
             if index == last {
                 ui::class(&button, "crumb-current");
             }
-            button.set_tooltip_text(Some(&target.to_string_lossy()));
+            button.set_tooltip_text(Some(&display_path(&target)));
             let weak = Rc::downgrade(self);
             button.connect_clicked(move |_| {
                 if let Some(browser) = weak.upgrade() {
@@ -868,7 +885,13 @@ impl Browser {
     fn go_up(self: &Rc<Self>) {
         let current = self.current.borrow().clone();
         if let Some(parent) = current.parent() {
-            let parent = normalize_path(parent);
+            let parent = if self.is_local {
+                normalize_path(parent)
+            } else if parent.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                parent.to_path_buf()
+            };
             if parent.as_path() != current.as_path() {
                 self.navigate(parent);
             }
@@ -884,16 +907,19 @@ impl Browser {
                 self.navigate(PathBuf::from("."));
                 return;
             }
-            if let Some(path) = raw.strip_prefix("~/") {
-                self.navigate(PathBuf::from(".").join(path.trim_start_matches('/')));
-                return;
-            }
+            let next = if let Some(path) = raw.strip_prefix("~/") {
+                PathBuf::from(path.trim_start_matches('/'))
+            } else if raw.starts_with('/') {
+                PathBuf::from(raw)
+            } else {
+                let current = self.current.borrow();
+                let dir = current.to_string_lossy();
+                PathBuf::from(format!("{}/{raw}", dir.trim_end_matches('/')))
+            };
+            self.navigate(next);
+            return;
         }
-        let candidate = if self.is_local {
-            expand_home(raw)
-        } else {
-            PathBuf::from(raw)
-        };
+        let candidate = expand_home(raw);
         let next = if candidate.is_absolute() {
             candidate
         } else {
@@ -948,22 +974,19 @@ impl Browser {
                 ("保存", gtk::ResponseType::Accept),
             ],
         );
-        dialog.set_default_size(670, 490);
-        let area = dialog.content_area();
-        ui::bounds(&area, 10, 12, 10);
+        dialog.set_default_size(680, 500);
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        ui::bounds(&body, 16, 20, 16);
         let editor = gtk::TextView::new();
         editor.set_monospace(true);
         let buffer = editor.buffer().expect("file editor buffer");
         buffer.set_text(original.as_deref().unwrap_or_default());
         let scroll = gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
         scroll.add(&editor);
-        area.pack_start(
-            &ui::narrow(&path.to_string_lossy(), "muted"),
-            false,
-            false,
-            5,
-        );
-        area.pack_start(&scroll, true, true, 0);
+        ui::class(&scroll, "notes-field");
+        body.pack_start(&ui::narrow(&display_path(&path), "muted"), false, false, 0);
+        body.pack_start(&scroll, true, true, 0);
+        dialog.content_area().pack_start(&body, true, true, 0);
         dialog.show_all();
         editor.grab_focus();
         let response = dialog.run();
@@ -1190,7 +1213,7 @@ impl Browser {
                 let Some(name) = file.file_name().and_then(|name| name.to_str()) else {
                     continue;
                 };
-                let Ok(target) = file_backend::child_path(&dir, name) else {
+                let Ok(target) = backend.target_path(&dir, name) else {
                     continue;
                 };
                 match backend.exists(&target).await {
@@ -1571,12 +1594,23 @@ impl Files {
         let handle = runtime.handle.clone();
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        ui::class(&root, "tool-panel");
+        let subtitle = if matches!(&endpoint, Endpoint::Local) {
+            "本机文件系统"
+        } else {
+            "远程与本机文件传输"
+        };
+        let (header, _) = ui::panel_header("folder", "文件管理", subtitle);
+        ui::bounds(&header, 10, 12, 2);
+        let close = ui::lucide_button("x", "关闭工具面板");
+        close.set_action_name(Some("win.close-dock"));
+        header.pack_end(&close, false, false, 0);
+        root.pack_start(&header, false, false, 0);
         let notebook = gtk::Notebook::new();
         notebook.set_vexpand(true);
         notebook.set_scrollable(true);
         ui::class(&notebook, "files-notebook");
         root.pack_start(&notebook, true, true, 0);
-
         let local_start = if local.as_os_str().is_empty() {
             crate::model::home_dir()
         } else {
@@ -1745,19 +1779,13 @@ fn human_size(bytes: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
-#[cfg(unix)]
-#[cfg(not(unix))]
-fn format_time(_seconds: u64) -> String {
-    String::new()
-}
-
 fn normalize_path(path: &Path) -> PathBuf {
     let mut output = PathBuf::new();
     let absolute = path.is_absolute();
     for component in path.components() {
         match component {
             Component::Prefix(prefix) => output.push(prefix.as_os_str()),
-            Component::RootDir => output.push("/"),
+            Component::RootDir => output.push(component.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
                 if matches!(output.components().next_back(), Some(Component::Normal(_))) {
@@ -1810,19 +1838,20 @@ fn prompt_text(
             ("确定", gtk::ResponseType::Accept),
         ],
     );
-    let area = dialog.content_area();
-    area.set_spacing(8);
-    ui::bounds(&area, 6, 12, 12);
+    dialog.set_default_size(400, -1);
+    dialog.set_resizable(false);
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    ui::bounds(&body, 18, 22, 18);
     let label = gtk::Label::new(Some(heading));
     label.set_xalign(0.0);
-    ui::class(&label, "muted");
+    ui::class(&label, "modal-label");
     let entry = gtk::Entry::new();
     entry.set_text(initial);
     entry.set_activates_default(true);
     entry.set_hexpand(true);
-    area.pack_start(&label, false, false, 0);
-    area.pack_start(&entry, false, false, 0);
-    dialog.set_default_response(gtk::ResponseType::Accept);
+    body.pack_start(&label, false, false, 0);
+    body.pack_start(&entry, false, false, 0);
+    dialog.content_area().pack_start(&body, false, false, 0);
     dialog.show_all();
     let response = dialog.run();
     let value = entry.text().to_string();
@@ -1868,4 +1897,38 @@ fn choose_folder(window: &gtk::ApplicationWindow, title: &str) -> Option<PathBuf
     };
     dialog.destroy();
     folder
+}
+
+fn display_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{unc}");
+        }
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return stripped.to_owned();
+        }
+    }
+    raw.into_owned()
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::display_path;
+    use std::path::Path;
+
+    #[test]
+    fn strips_windows_verbatim_prefix() {
+        assert_eq!(
+            display_path(Path::new(r"\\?\C:\Users\Misaki")),
+            r"C:\Users\Misaki"
+        );
+        assert_eq!(display_path(Path::new(r"\\?\C:\")), r"C:\");
+        assert_eq!(
+            display_path(Path::new(r"\\?\UNC\server\share")),
+            r"\\server\share"
+        );
+        assert_eq!(display_path(Path::new("/home/misaki")), "/home/misaki");
+    }
 }

@@ -16,15 +16,20 @@
 
 use crate::proxy;
 use crate::transport::{Endpoint, FtpTarget, SshSession};
+#[cfg(windows)]
+use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+#[cfg(unix)]
 use std::{
     ffi::CString,
-    fmt, io,
-    os::unix::ffi::OsStrExt,
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     process::Stdio,
+    sync::Mutex,
+};
+use std::{
+    fmt, io,
+    path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -33,17 +38,20 @@ use suppaftp::{
     FtpError, FtpStream, ImplFtpStream, NativeTlsConnector, NativeTlsFtpStream, TlsStream,
     list::ListParser, types::FileType as FtpFileType,
 };
+#[cfg(unix)]
+use tokio::process::{Child, Command};
 use tokio::{
     fs,
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    process::{Child, Command},
 };
 
 pub const TEXT_LIMIT: u64 = 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const SFTP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const SFTP_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(unix)]
 const SFTP_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(unix)]
 const STDERR_LIMIT: usize = 8 * 1024;
 
 /// One row in a directory listing.
@@ -111,12 +119,48 @@ pub fn validate_name(name: &str) -> Result<(), FileError> {
 /// Join one validated name onto a directory.
 pub fn child_path(dir: &Path, name: &str) -> Result<PathBuf, FileError> {
     validate_name(name)?;
+    #[cfg(windows)]
+    {
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end()
+            .to_ascii_uppercase();
+        let reserved_device = matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|n| {
+                matches!(
+                    n,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            });
+        if reserved_device
+            || name.ends_with(['.', ' '])
+            || name.contains(['\\', ':', '*', '?', '"', '<', '>', '|'])
+            || name.chars().any(char::is_control)
+        {
+            return Err(FileError::InvalidName(
+                "名称不是有效的 Windows 文件名".into(),
+            ));
+        }
+    }
     Ok(dir.join(name))
 }
 
 /// Join a POSIX remote path segment. Remote listings are always `/` separated.
 pub fn posix_join(dir: &str, name: &str) -> Result<String, FileError> {
     validate_name(name)?;
+    #[cfg(windows)]
+    if name.contains(['\\', ':']) {
+        return Err(FileError::InvalidName(
+            "此远程名称不能安全地表示为 Windows 路径".into(),
+        ));
+    }
     if dir.is_empty() || dir == "." {
         Ok(name.to_string())
     } else if dir.ends_with('/') {
@@ -144,6 +188,10 @@ fn ensure_direct_child(dir: &Path, path: &Path) -> Result<(), FileError> {
 fn remote_string(path: &Path) -> Result<String, FileError> {
     match path.to_str() {
         Some("") => Ok(".".to_string()),
+        #[cfg(windows)]
+        Some(text) if text.contains(['\\', ':']) => {
+            Err(FileError::InvalidName("远程路径必须使用 POSIX 格式".into()))
+        }
         Some(text) => Ok(text.to_string()),
         None => Err(FileError::InvalidName("远程路径无法用 UTF-8 表示".into())),
     }
@@ -270,6 +318,14 @@ impl FileBackend {
         matches!(self.kind, Kind::Local | Kind::Ssh(_))
     }
 
+    pub(crate) fn target_path(&self, dir: &Path, name: &str) -> Result<PathBuf, FileError> {
+        if matches!(self.kind, Kind::Local) {
+            child_path(dir, name)
+        } else {
+            posix_join(&remote_string(dir)?, name).map(PathBuf::from)
+        }
+    }
+
     pub async fn list(&self, dir: &Path) -> Result<(PathBuf, Vec<Entry>), FileError> {
         self.check()?;
         match &self.kind {
@@ -307,7 +363,7 @@ impl FileBackend {
 
     pub async fn mkdir(&self, dir: &Path, name: &str) -> Result<(), FileError> {
         self.check()?;
-        let target = child_path(dir, name)?;
+        let target = self.target_path(dir, name)?;
         match &self.kind {
             Kind::Local => match fs::create_dir(&target).await {
                 Ok(()) => Ok(()),
@@ -341,7 +397,7 @@ impl FileBackend {
     ) -> Result<(), FileError> {
         self.check()?;
         ensure_direct_child(dir, from)?;
-        let target = child_path(dir, new_name)?;
+        let target = self.target_path(dir, new_name)?;
         if from == target {
             return Ok(());
         }
@@ -441,8 +497,7 @@ impl FileBackend {
             .and_then(|name| name.to_str())
             .ok_or_else(|| FileError::InvalidName("本机文件名无法用 UTF-8 表示".into()))?
             .to_string();
-        validate_name(&name)?;
-        let target = child_path(remote_dir, &name)?;
+        let target = self.target_path(remote_dir, &name)?;
         match &self.kind {
             Kind::Local => {
                 let mut source = fs::File::open(local)
@@ -540,12 +595,16 @@ impl FileBackend {
         }
         match &self.kind {
             Kind::Local => {
-                let mode = if let Some(original) = original {
+                let permissions = if let Some(original) = original {
                     let (current, mode) = local_text(path).await?;
                     check_edit_version(path, original, &current)?;
-                    mode
+                    #[cfg(windows)]
+                    if mode.readonly() {
+                        return Err(FileError::Permission(path.display().to_string()));
+                    }
+                    Some(mode)
                 } else {
-                    0o600
+                    None
                 };
                 let parent = path
                     .parent()
@@ -557,8 +616,9 @@ impl FileBackend {
                 let (staged, mut file) = create_local_temp(parent, name).await?;
                 let written = async {
                     file.write_all(text.as_bytes()).await?;
-                    file.set_permissions(std::fs::Permissions::from_mode(mode))
-                        .await?;
+                    if let Some(permissions) = permissions {
+                        file.set_permissions(permissions).await?;
+                    }
                     file.sync_all().await
                 }
                 .await;
@@ -586,8 +646,14 @@ impl FileBackend {
 
 /// Launch a local path with the desktop handler. The child is reaped on a helper thread
 /// so a slow viewer never blocks the GTK main loop.
+#[cfg(unix)]
 pub fn open_local(path: &Path) -> Result<(), FileError> {
-    let mut command = std::process::Command::new("xdg-open");
+    let opener = if cfg!(target_os = "macos") {
+        "/usr/bin/open"
+    } else {
+        "xdg-open"
+    };
+    let mut command = std::process::Command::new(opener);
     command
         .arg(path)
         .stdin(Stdio::null())
@@ -603,6 +669,14 @@ pub fn open_local(path: &Path) -> Result<(), FileError> {
             .map_err(|error| FileError::Local(format!("无法启动打开进程: {error}"))),
         Err(error) => Err(FileError::Local(format!("无法打开文件: {error}"))),
     }
+}
+
+#[cfg(windows)]
+pub fn open_local(path: &Path) -> Result<(), FileError> {
+    use gtk::{gio, prelude::*};
+    let uri = gio::File::for_path(path).uri();
+    gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>)
+        .map_err(|error| FileError::Local(format!("无法打开文件：{error}")))
 }
 
 /* ---------------------------------------------------------------------------------------
@@ -657,6 +731,17 @@ async fn remove_local(path: &Path) -> Result<(), FileError> {
     let metadata = fs::symlink_metadata(path)
         .await
         .map_err(|error| local_error(error, path))?;
+    #[cfg(windows)]
+    if metadata.file_attributes()
+        & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+        != 0
+        && (metadata.is_dir()
+            || std::os::windows::fs::FileTypeExt::is_symlink_dir(&metadata.file_type()))
+    {
+        return fs::remove_dir(path)
+            .await
+            .map_err(|error| local_error(error, path));
+    }
     if metadata.is_dir() && !metadata.file_type().is_symlink() {
         fs::remove_dir_all(path)
             .await
@@ -673,7 +758,9 @@ async fn create_local_temp(dir: &Path, name: &str) -> Result<(PathBuf, fs::File)
     for _ in 0..8 {
         let candidate = unique_sibling(&dir.join(name), "part");
         let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true).mode(0o600);
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
         match options.open(&candidate).await {
             Ok(file) => return Ok((candidate, file)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -769,10 +856,14 @@ async fn read_editor_text(reader: impl AsyncRead + Unpin) -> Result<String, File
     Ok(text)
 }
 
-async fn local_text(path: &Path) -> Result<(String, u32), FileError> {
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+async fn local_text(path: &Path) -> Result<(String, std::fs::Permissions), FileError> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(windows)]
+    options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    let file = options
         .open(path)
         .await
         .map_err(|error| local_error(error, path))?;
@@ -780,13 +871,21 @@ async fn local_text(path: &Path) -> Result<(String, u32), FileError> {
         .metadata()
         .await
         .map_err(|error| local_error(error, path))?;
+    #[cfg(windows)]
+    if meta.file_attributes()
+        & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+        != 0
+    {
+        return Err(FileError::Transfer("不能编辑指向其他位置的文件".into()));
+    }
     if !meta.is_file() {
         return Err(FileError::Transfer("只能编辑普通文件".into()));
     }
-    Ok((
-        read_editor_text(file).await?,
-        meta.permissions().mode() & 0o777,
-    ))
+    #[cfg(unix)]
+    let permissions = std::fs::Permissions::from_mode(meta.permissions().mode() & 0o777);
+    #[cfg(windows)]
+    let permissions = meta.permissions();
+    Ok((read_editor_text(file).await?, permissions))
 }
 
 fn check_edit_version(path: &Path, original: &str, current: &str) -> Result<(), FileError> {
@@ -820,16 +919,20 @@ pub fn probe_sftp_latency(session: &Arc<SshSession>) -> anyhow::Result<Duration>
 
 struct SftpConnection {
     session: russh_sftp::client::SftpSession,
+    #[cfg(unix)]
     child: Child,
 }
 
 impl SftpConnection {
     async fn finish(self) {
         let Self {
-            session, mut child, ..
+            session,
+            #[cfg(unix)]
+            mut child,
         } = self;
         let _ = tokio::time::timeout(SFTP_CLOSE_TIMEOUT, session.close()).await;
         drop(session);
+        #[cfg(unix)]
         match tokio::time::timeout(SFTP_EXIT_TIMEOUT, child.wait()).await {
             Ok(_) => {}
             Err(_) => {
@@ -840,11 +943,13 @@ impl SftpConnection {
     }
 }
 
+#[cfg(unix)]
 async fn stop_child(child: &mut Child) {
     let _ = child.kill().await;
     let _ = child.wait().await;
 }
 
+#[cfg(unix)]
 fn stderr_text(buffer: &Arc<Mutex<Vec<u8>>>) -> String {
     let guard = buffer
         .lock()
@@ -862,6 +967,7 @@ async fn connect_sftp(session: &Arc<SshSession>) -> Result<SftpConnection, FileE
     connect_sftp_with_timeout(session, SFTP_HANDSHAKE_TIMEOUT).await
 }
 
+#[cfg(unix)]
 async fn connect_sftp_with_timeout(
     session: &Arc<SshSession>,
     handshake_timeout: Duration,
@@ -928,6 +1034,26 @@ async fn connect_sftp_with_timeout(
                 "SFTP 握手超时，服务器没有响应".to_string(),
             ))
         }
+    }
+}
+
+#[cfg(windows)]
+async fn connect_sftp_with_timeout(
+    session: &Arc<SshSession>,
+    handshake_timeout: Duration,
+) -> Result<SftpConnection, FileError> {
+    let connection = tokio::time::timeout(handshake_timeout, async {
+        let stream = session.sftp_stream().await?;
+        let session = russh_sftp::client::SftpSession::new(stream).await?;
+        Ok::<_, anyhow::Error>(SftpConnection { session })
+    })
+    .await;
+    match connection {
+        Ok(Ok(connection)) => Ok(connection),
+        Ok(Err(error)) => Err(FileError::Unavailable(format!("SFTP 握手失败：{error:#}"))),
+        Err(_) => Err(FileError::Unavailable(
+            "SFTP 握手超时，服务器没有响应".into(),
+        )),
     }
 }
 
@@ -1865,11 +1991,14 @@ fn ftp_upload_on<T: TlsStream>(
 }
 
 fn create_local_temp_sync(dir: &Path, name: &str) -> Result<(PathBuf, std::fs::File), FileError> {
+    #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
     for _ in 0..8 {
         let candidate = unique_sibling(&dir.join(name), "part");
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true).mode(0o600);
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
         match options.open(&candidate) {
             Ok(file) => return Ok((candidate, file)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -1883,12 +2012,22 @@ fn replace_local_sync(from: &Path, target: &Path, overwrite: bool) -> Result<(),
     if overwrite {
         return std::fs::rename(from, target).map_err(|error| local_error(error, target));
     }
-    let input = CString::new(from.as_os_str().as_bytes())
-        .map_err(|_| FileError::InvalidName("源路径含 NUL".into()))?;
-    let output = CString::new(target.as_os_str().as_bytes())
-        .map_err(|_| FileError::InvalidName("目标路径含 NUL".into()))?;
-    // The destination may have appeared after the user selected it. Check and
-    // publish in one operation, including when copying into a different pane.
+    // Publish without replacing a destination created after the user confirmed.
+    let Err(error) = rename_exclusive(from, target) else {
+        return Ok(());
+    };
+    if error.kind() == io::ErrorKind::AlreadyExists {
+        Err(FileError::Conflict(target.display().to_string()))
+    } else {
+        Err(local_error(error, target))
+    }
+}
+
+#[cfg(unix)]
+fn rename_exclusive(from: &Path, target: &Path) -> io::Result<()> {
+    let input = CString::new(from.as_os_str().as_bytes())?;
+    let output = CString::new(target.as_os_str().as_bytes())?;
+    #[cfg(target_os = "linux")]
     let result = unsafe {
         libc::renameat2(
             libc::AT_FDCWD,
@@ -1898,14 +2037,30 @@ fn replace_local_sync(from: &Path, target: &Path, overwrite: bool) -> Result<(),
             libc::RENAME_NOREPLACE,
         )
     };
+    #[cfg(target_os = "macos")]
+    let result = unsafe { libc::renamex_np(input.as_ptr(), output.as_ptr(), libc::RENAME_EXCL) };
     if result == 0 {
-        return Ok(());
-    }
-    let error = io::Error::last_os_error();
-    if error.kind() == io::ErrorKind::AlreadyExists {
-        Err(FileError::Conflict(target.display().to_string()))
+        Ok(())
     } else {
-        Err(local_error(error, target))
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn rename_exclusive(from: &Path, target: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let input: Vec<_> = from.as_os_str().encode_wide().chain([0]).collect();
+    let output: Vec<_> = target.as_os_str().encode_wide().chain([0]).collect();
+    if input[..input.len() - 1].contains(&0) || output[..output.len() - 1].contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains NUL",
+        ));
+    }
+    if unsafe { MoveFileExW(input.as_ptr(), output.as_ptr(), 0) } != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
@@ -2015,6 +2170,19 @@ mod tests {
         assert_eq!(posix_join("/srv/", "a").unwrap(), "/srv/a");
         assert_eq!(posix_join(".", "a").unwrap(), "a");
         assert!(posix_join("/srv", "../x").is_err());
+        #[cfg(windows)]
+        for name in [
+            "..\\outside",
+            "C:outside",
+            "foo:stream",
+            "NUL.txt",
+            "backup.",
+        ] {
+            assert!(
+                child_path(dir, name).is_err(),
+                "{name:?} is not a safe Windows child"
+            );
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "miter"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 readme = false
@@ -20,9 +20,35 @@ resvg = { version = "0.46", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tempfile = "3.27"
-tokio = { version = "1.52", features = ["fs", "io-util", "net", "process", "rt", "time"] }
+tokio = { version = "1.52", features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
 url = "2.5"
 zeroize = "1.8"
+
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+sysinfo = { version = "0.39", default-features = false, features = ["system", "network", "user"] }
+
+[target.'cfg(windows)'.dependencies]
+os_pipe = "1.2"
+# 0.9 requests cursor inheritance before this terminal's pipe readers start.
+portable-pty = "=0.8.1"
+russh = { version = "0.65.4", default-features = false, features = ["ring", "rsa"] }
+windows-core = "0.62"
+wry = { version = "0.58.2", default-features = false }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Environment",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [build-dependencies]
 pkg-config = "0.3"

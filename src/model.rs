@@ -38,7 +38,7 @@ fn default_font() -> String {
     "Monospace".into()
 }
 fn default_font_size() -> u16 {
-    12
+    if cfg!(windows) { 13 } else { 12 }
 }
 fn default_scrollback() -> u32 {
     10_000
@@ -295,9 +295,28 @@ pub struct QuickCommand {
 }
 
 pub fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/"))
+    #[cfg(windows)]
+    {
+        if let Some(home) = std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()) {
+            return PathBuf::from(home);
+        }
+        let drive = std::env::var_os("HOMEDRIVE");
+        let path = std::env::var_os("HOMEPATH");
+        if let (Some(drive), Some(path)) = (drive, path) {
+            let mut home = std::ffi::OsString::from(drive);
+            home.push(path);
+            if !home.is_empty() {
+                return PathBuf::from(home);
+            }
+        }
+        PathBuf::from(".")
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"))
+    }
 }
 
 pub fn local_dir(path: &str) -> PathBuf {

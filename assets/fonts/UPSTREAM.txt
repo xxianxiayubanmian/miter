@@ -1,0 +1,1 @@
+Inter Variable is the Inter 4.1 TrueType font from https://github.com/rsms/inter/tree/v4.1/docs/font-files (InterVariable.ttf). It is distributed under the included SIL Open Font License.

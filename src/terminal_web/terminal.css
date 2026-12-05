@@ -1,0 +1,75 @@
+@font-face {
+    font-family: 'Miter Cascadia';
+    src: url('/vendor/cascadia-regular.woff2') format('woff2');
+    font-style: normal;
+    font-weight: 400;
+    font-display: block;
+}
+@font-face {
+    font-family: 'Miter Cascadia';
+    src: url('/vendor/cascadia-bold.woff2') format('woff2');
+    font-style: normal;
+    font-weight: 700;
+    font-display: block;
+}
+
+:root {
+    color-scheme: dark;
+    --menu: rgba(21, 26, 34, 0.92);
+    --ink: #f6f7f9;
+    --hover: rgba(255, 255, 255, 0.11);
+    --scroll-thumb: rgba(255, 255, 255, 0.14);
+    --scroll-thumb-hover: rgba(255, 255, 255, 0.30);
+}
+:root.light {
+    color-scheme: light;
+    --menu: rgba(255, 255, 255, 0.94);
+    --ink: #1d1d1f;
+    --hover: rgba(0, 0, 0, 0.08);
+    --scroll-thumb: rgba(0, 0, 0, 0.16);
+    --scroll-thumb-hover: rgba(0, 0, 0, 0.32);
+}
+html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+html { background: var(--canvas, transparent); }
+[hidden] { display: none !important; }
+#wallpaper { position: absolute; pointer-events: none; background: center / cover no-repeat; }
+#terminal { position: absolute; inset: 6px 8px 8px 12px; }
+#terminal .xterm { height: 100%; }
+/* Let the workspace show through empty cells, not through explicit ANSI colors. */
+#terminal .xterm-viewport {
+    background-color: transparent;
+}
+#terminal .xterm-viewport::-webkit-scrollbar { width: 6px; height: 6px; }
+#terminal .xterm-viewport::-webkit-scrollbar-track { background: transparent; }
+#terminal .xterm-viewport::-webkit-scrollbar-thumb {
+    background: var(--scroll-thumb);
+    border-radius: 999px;
+}
+#terminal .xterm-viewport::-webkit-scrollbar-thumb:hover { background: var(--scroll-thumb-hover); }
+#terminal .xterm-viewport::-webkit-scrollbar-button { display: none; }
+#menu {
+    position: absolute;
+    z-index: 20;
+    min-width: 124px;
+    padding: 4px;
+    color: var(--ink);
+    background: var(--menu);
+    backdrop-filter: blur(14px);
+    border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent);
+    border-radius: 9px;
+    box-shadow: 0 10px 28px #0004;
+    font: 13px 'Inter Variable', 'Microsoft YaHei UI', 'Segoe UI', sans-serif;
+}
+#menu button {
+    display: block;
+    width: 100%;
+    padding: 6px 10px;
+    text-align: start;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+}
+#menu button:hover, #menu button:focus-visible { outline: none; background: var(--hover); }
+#menu button:disabled { opacity: .45; }

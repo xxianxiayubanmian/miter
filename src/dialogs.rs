@@ -1,15 +1,14 @@
-mod cli_settings;
+pub(crate) mod cli_settings;
 
 use crate::{
-    model::{Bookmark, HighlightRule, QuickCommand, WorkspaceData},
+    model::{Bookmark, QuickCommand},
     profile::{self, Import},
     protocol, proxy, ui,
-    wallpaper::Wallpaper,
 };
 use anyhow::{Result, ensure};
 use gtk::{pango, prelude::*};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fs,
     path::{Path, PathBuf},
     rc::Rc,
@@ -20,14 +19,21 @@ const ACCEPT: gtk::ResponseType = gtk::ResponseType::Accept;
 const CANCEL: gtk::ResponseType = gtk::ResponseType::Cancel;
 const SAVE: gtk::ResponseType = gtk::ResponseType::Other(1);
 const REMOVE: gtk::ResponseType = gtk::ResponseType::Other(2);
-const IMPORT: gtk::ResponseType = gtk::ResponseType::Other(3);
-const EXPORT: gtk::ResponseType = gtk::ResponseType::Other(4);
 
 pub enum ConnectionAction {
     Connect(Bookmark),
     Save(Bookmark),
     Remove,
 }
+
+const OTHER_PROTOCOLS: &[(&str, &str)] = &[
+    ("ftp", "FTP"),
+    ("ftps", "FTPS"),
+    ("rdp", "RDP"),
+    ("vnc", "VNC"),
+    ("spice", "SPICE"),
+    ("web", "网页"),
+];
 
 pub fn connection(
     parent: &gtk::ApplicationWindow,
@@ -40,39 +46,69 @@ pub fn connection(
         if current.is_some() {
             "编辑主机"
         } else {
-            "新建主机"
+            "创建主机"
         },
         parent,
         &[("取消", CANCEL), ("保存", SAVE), ("连接", ACCEPT)],
     );
     if current.is_some() {
-        ui::class(&dialog.add_button("删除书签", REMOVE), "danger");
+        let remove = dialog.add_button("删除书签", REMOVE);
+        ui::class(&remove, "danger-action");
+        if let Some(button_box) = remove
+            .parent()
+            .and_then(|parent| parent.downcast::<gtk::ButtonBox>().ok())
+        {
+            button_box.set_child_secondary(&remove, true);
+        }
     }
-    dialog.set_default_size(640, 760);
+    dialog.set_default_size(560, 798);
     dialog.set_default_response(ACCEPT);
+
     let content = dialog.content_area();
-    let form = gtk::Box::new(gtk::Orientation::Vertical, 16);
-    ui::bounds(&form, 22, 24, 22);
-    form.pack_start(&ui::text("连接资料", "heading"), false, false, 0);
-    form.pack_start(
-        &wrapping(
-            "立即连接，或把这组参数保存到左侧的连接列表。",
-            "dialog-description",
-        ),
-        false,
-        false,
-        0,
-    );
-    let basics = grid();
+    let form = vbox(11);
+    ui::bounds(&form, 14, 22, 12);
+
+    // 1. Name + Icon picker ---------------------------------------------------
+    let title = entry(&initial.title, "例如: Production Web 01");
+    let icon_button = gtk::Button::new();
+    icon_button.set_can_focus(false);
+    icon_button.set_focus_on_click(false);
+    ui::class(&icon_button, "host-icon-button");
+    icon_button.set_tooltip_text(Some("选择主机图标"));
+    if let Some(accessible) = icon_button.accessible() {
+        accessible.set_name("选择主机图标");
+    }
+    let icon_id = Rc::new(RefCell::new(initial.icon.clone()));
+    render_host_icon(&icon_button, &icon_id.borrow(), icon_dir);
+    let parent_window: gtk::Window = parent.clone().upcast();
+    {
+        let icon_id = icon_id.clone();
+        let folder = icon_dir.to_path_buf();
+        let chooser_parent = parent_window.clone();
+        let button = icon_button.clone();
+        icon_button.connect_clicked(move |_| {
+            let current = icon_id.borrow().clone();
+            if let Some(id) = host_icon_picker(&chooser_parent, &current, &folder) {
+                icon_id.replace(id.clone());
+                render_host_icon(&button, &id, &folder);
+            }
+        });
+    }
+    let name_row = hbox(10);
+    name_row.pack_start(&icon_button, false, false, 0);
+    name_row.pack_start(&title, true, true, 0);
+    form.pack_start(&modal_field("名称", true, &name_row), false, false, 0);
+
+    // 2. Protocol segmented bar (+ secondary bar for extra protocols) ---------
     let kind = gtk::ComboBoxText::new();
     for (id, label) in [
-        ("ssh", "SSH / SFTP"),
-        ("sftp", "仅 SFTP"),
-        ("ftps", "FTPS"),
-        ("local", "本地终端"),
-        ("serial", "串口"),
+        ("ssh", "SSH"),
+        ("sftp", "SFTP"),
         ("telnet", "Telnet"),
-        ("ftp", "FTP / FTPS"),
+        ("serial", "串口"),
+        ("local", "本地"),
+        ("ftp", "FTP"),
+        ("ftps", "FTPS"),
         ("rdp", "RDP"),
         ("vnc", "VNC"),
         ("spice", "SPICE"),
@@ -83,220 +119,205 @@ pub fn connection(
     if !kind.set_active_id(Some(initial.protocol())) {
         kind.set_active_id(Some("ssh"));
     }
-    let protocol_label = gtk::Label::with_mnemonic("协议");
-    ui::class(&protocol_label, "field-label");
-    protocol_label.set_xalign(0.0);
-    basics.attach(&protocol_label, 0, 0, 1, 1);
-    let protocol_row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
-    let protocol_buttons = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    kind.set_no_show_all(true);
+    kind.hide();
+
+    let primary_track = segmented_track();
+    let primary_buttons: Rc<RefCell<Vec<(String, gtk::Button)>>> = Rc::new(RefCell::new(Vec::new()));
+    let other_track = segmented_track();
+    ui::class(&other_track, "sub-track");
+    other_track.set_no_show_all(true);
+    let other_buttons: Rc<RefCell<Vec<(String, gtk::Button)>>> = Rc::new(RefCell::new(Vec::new()));
+
     for (id, label) in [
         ("ssh", "SSH"),
         ("sftp", "SFTP"),
         ("telnet", "Telnet"),
         ("serial", "串口"),
         ("local", "本地"),
+        ("other", "其他"),
     ] {
-        let button = gtk::Button::with_label(label);
-        ui::class(&button, "protocol-choice");
-        let kind = kind.clone();
-        let id = id.to_string();
-        let clicked = id.clone();
+        let button = segmented_button(label);
+        let kind_ref = kind.clone();
+        let id_str = id.to_string();
+        let clicked = id_str.clone();
         button.connect_clicked(move |_| {
-            kind.set_active_id(Some(&clicked));
-        });
-        protocol_row.pack_start(&button, false, false, 0);
-        protocol_buttons.borrow_mut().push((id, button));
-    }
-    let more = gtk::ComboBoxText::new();
-    more.append(Some("none"), "其他协议");
-    for (id, label) in [
-        ("ftp", "FTP"),
-        ("ftps", "FTPS"),
-        ("rdp", "RDP"),
-        ("vnc", "VNC"),
-        ("spice", "SPICE"),
-        ("web", "网页"),
-    ] {
-        more.append(Some(id), label);
-    }
-    more.set_tooltip_text(Some("其他协议"));
-    let kind_for_more = kind.clone();
-    more.connect_changed(move |combo| {
-        if let Some(id) = combo.active_id()
-            && id != "none"
-        {
-            kind_for_more.set_active_id(Some(&id));
-        }
-    });
-    protocol_row.pack_end(&more, false, false, 0);
-    basics.attach(&protocol_row, 1, 0, 1, 1);
-    let buttons = protocol_buttons.clone();
-    let more_for_kind = more.clone();
-    kind.connect_changed(move |kind| {
-        let active = kind.active_id().unwrap_or_default();
-        for (id, button) in buttons.borrow().iter() {
-            if id == &active {
-                ui::class(button, "active");
+            if clicked == "other" {
+                let current = active(&kind_ref);
+                if !is_other_protocol(&current) {
+                    kind_ref.set_active_id(Some("ftp"));
+                }
             } else {
-                button.style_context().remove_class("active");
+                kind_ref.set_active_id(Some(&clicked));
             }
-        }
-        if ["ftp", "ftps", "rdp", "vnc", "spice", "web"].contains(&active.as_str()) {
-            more_for_kind.set_active_id(Some(&active));
-        } else {
-            more_for_kind.set_active_id(Some("none"));
-        }
-    });
-    // The hidden combo keeps the existing protocol-specific save and
-    // visibility logic; the segmented buttons above drive it.
-    kind.set_no_show_all(true);
-    kind.hide();
-    if more.active_id().is_none() {
-        more.set_active_id(Some("none"));
+        });
+        primary_track.pack_start(&button, true, true, 0);
+        primary_buttons.borrow_mut().push((id_str, button));
     }
-    let current_kind = kind.active_id().unwrap_or_else(|| "ssh".into());
-    kind.set_active_id(None);
-    kind.set_active_id(Some(&current_kind));
-    let title = entry(&initial.title, "如 生产服务器");
-    let icon_button = gtk::Button::new();
-    ui::class(&icon_button, "host-icon-button");
-    icon_button.set_tooltip_text(Some("选择主机图标"));
-    if let Some(accessible) = icon_button.accessible() {
-        accessible.set_name("选择主机图标");
-    }
-    let icon_id = Rc::new(RefCell::new(initial.icon.clone()));
-    render_host_icon(&icon_button, &icon_id.borrow(), icon_dir);
-    let parent_window: gtk::Window = parent.clone().upcast();
-    let icon_id2 = icon_id.clone();
-    let folder = icon_dir.to_path_buf();
-    let chooser_parent = parent_window.clone();
-    let button = icon_button.clone();
-    icon_button.connect_clicked(move |_| {
-        let parent = chooser_parent.clone();
-        let current = icon_id2.borrow().clone();
-        if let Some(id) = host_icon_picker(&parent, &current, &folder) {
-            icon_id2.replace(id.clone());
-            render_host_icon(&button, &id, &folder);
-        }
-    });
-    let name_label = gtk::Label::with_mnemonic("名称");
-    ui::class(&name_label, "field-label");
-    name_label.set_mnemonic_widget(Some(&title));
-    name_label.set_xalign(0.0);
-    basics.attach(&name_label, 0, 1, 1, 1);
-    let name_row = gtk::Box::new(gtk::Orientation::Horizontal, 9);
-    name_row.pack_start(&icon_button, false, false, 0);
-    name_row.pack_start(&title, true, true, 0);
-    basics.attach(&name_row, 1, 1, 1, 1);
-    let group = gtk::ComboBoxText::with_entry();
-    for name in groups {
-        group.append(Some(name), name);
-    }
-    if initial.group.is_empty() {
-        if let Some(entry) = group.child().and_then(|w| w.downcast::<gtk::Entry>().ok()) {
-            entry.set_placeholder_text(Some("未分组"));
-        }
-    } else if !group.set_active_id(Some(&initial.group))
-        && let Some(entry) = group.child().and_then(|w| w.downcast::<gtk::Entry>().ok())
-    {
-        entry.set_text(&initial.group);
-    }
-    ui::field(&basics, 2, "分组", &group);
-    let description = gtk::TextView::new();
-    description.set_wrap_mode(gtk::WrapMode::WordChar);
-    description.set_size_request(-1, 76);
-    description
-        .buffer()
-        .expect("text buffer")
-        .set_text(&initial.description);
-    let notes = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
-    notes.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-    notes.set_size_request(-1, 76);
-    notes.add(&description);
-    ui::class(&notes, "notes-field");
-    ui::field(&basics, 3, "备注", &notes);
-    form.pack_start(&basics, false, false, 0);
 
+    for (id, label) in OTHER_PROTOCOLS {
+        let button = segmented_button(label);
+        let kind_ref = kind.clone();
+        let id_str = (*id).to_string();
+        let clicked = id_str.clone();
+        button.connect_clicked(move |_| {
+            kind_ref.set_active_id(Some(&clicked));
+        });
+        other_track.pack_start(&button, true, true, 0);
+        other_buttons.borrow_mut().push((id_str, button));
+    }
+
+    let protocol_box = vbox(6);
+    protocol_box.pack_start(&primary_track, false, false, 0);
+    protocol_box.pack_start(&other_track, false, false, 0);
+    form.pack_start(&modal_field("协议", false, &protocol_box), false, false, 0);
+
+    // 3. Protocol-specific details stack --------------------------------------
     let details = gtk::Stack::new();
     details.set_hhomogeneous(true);
     details.set_vhomogeneous(false);
-    let network = grid();
-    let host = entry(&initial.host, "如 server.example.com，或 SSH 配置中的别名");
+
+    // 3a. Network page --------------------------------------------------------
+    let network = vbox(11);
+    let host = entry(&initial.host, "例如: 192.168.1.10 或 server.com");
     let port = entry(
         &if initial.port == 0 {
             String::new()
         } else {
             initial.port.to_string()
         },
-        "默认端口",
+        "22",
     );
+    port.set_width_chars(6);
     port.set_input_purpose(gtk::InputPurpose::Digits);
-    let user = entry(&initial.username, "可选，SSH 可沿用本地用户名");
-    let password = secret(&initial.password, "留空则连接时输入（SSH / RDP）");
+    let addr_row = hbox(12);
+    let host_field = modal_field("IP 地址", true, &host);
+    host_field.set_hexpand(true);
+    let port_field = modal_field("端口", false, &port);
+    port.set_hexpand(false);
+    port_field.set_hexpand(false);
+    port_field.set_width_request(118);
+    addr_row.pack_start(&host_field, true, true, 0);
+    addr_row.pack_start(&port_field, false, false, 0);
+    network.pack_start(&addr_row, false, false, 0);
+
+    // Auth mode segmented control (SSH / SFTP)
+    let initial_auth = if !initial.private_key_path.trim().is_empty() {
+        1u8
+    } else {
+        0u8
+    };
+    let auth_mode = Rc::new(Cell::new(initial_auth)); // 0=manual, 1=key, 2=none
+    let auth_track = segmented_track();
+    let auth_btn_manual = segmented_button("手动输入");
+    let auth_btn_key = segmented_button("私钥认证");
+    let auth_btn_none = segmented_button("无密码");
+    for btn in [&auth_btn_manual, &auth_btn_key, &auth_btn_none] {
+        auth_track.pack_start(btn, true, true, 0);
+    }
+    let auth_section = modal_field("认证方式", false, &auth_track);
+    network.pack_start(&auth_section, false, false, 0);
+
+    let user = entry(&initial.username, "例如: root");
+    let (password_box, password) = secret_with_toggle(&initial.password, "留空则连接时输入");
+    let cred_row = hbox(12);
+    cred_row.set_homogeneous(true);
+    let user_field = modal_field("用户名（可选）", false, &user);
+    let pass_field = modal_field("密码（可选）", false, &password_box);
+    cred_row.pack_start(&user_field, true, true, 0);
+    cred_row.pack_start(&pass_field, true, true, 0);
+    network.pack_start(&cred_row, false, false, 0);
+
+    let key = entry(&initial.private_key_path, "例如: ~/.ssh/id_ed25519");
+    let key_browse = ui::lucide_button_sized("folder-open", "选择私钥文件", 15);
+    key_browse.set_can_focus(false);
+    ui::class(&key_browse, "modal-icon-btn");
+    {
+        let key_ref = key.clone();
+        let owner = dialog.downgrade();
+        key_browse.connect_clicked(move |_| {
+            if let Some(owner) = owner.upgrade()
+                && let Some(path) = choose_file(&owner, "选择 OpenSSH 私钥文件", false)
+            {
+                key_ref.set_text(&path.to_string_lossy());
+            }
+        });
+    }
+    let key_input_row = hbox(6);
+    key_input_row.pack_start(&key, true, true, 0);
+    key_input_row.pack_start(&key_browse, false, false, 0);
+    let (key_pass_box, key_password) = secret_with_toggle(&initial.passphrase, "私钥口令（可选）");
+    let key_section = vbox(12);
+    key_section.pack_start(&modal_field("私钥路径", false, &key_input_row), false, false, 0);
+    key_section.pack_start(&modal_field("私钥口令（可选）", false, &key_pass_box), false, false, 0);
+    network.pack_start(&key_section, false, false, 0);
+
     let domain = entry(&initial.domain, "可选");
+    let domain_field = modal_field("域（可选）", false, &domain);
+    network.pack_start(&domain_field, false, false, 0);
+
     let secure = gtk::CheckButton::with_label("显式 FTPS（校验服务端证书）");
     secure.set_active(initial.secure || initial.protocol() == "ftps");
-    let view = gtk::CheckButton::with_label("仅查看");
+    network.pack_start(&secure, false, false, 0);
+
+    let view = gtk::CheckButton::with_label("仅查看（只读模式）");
     view.set_active(initial.view_only);
-    ui::field(&network, 0, "主机", &host);
-    ui::field(&network, 1, "端口", &port);
-    ui::field(&network, 2, "用户名", &user);
-    ui::field(&network, 3, "密码", &password);
-    ui::field(&network, 4, "域", &domain);
-    ui::field(&network, 5, "传输加密", &secure);
-    ui::field(&network, 6, "远程显示", &view);
-    let session_proxy = secret(&initial.proxy, "留空继承全局代理");
-    session_proxy.set_input_purpose(gtk::InputPurpose::Url);
-    ui::field(&network, 8, "连接代理", &session_proxy);
-    let ssh = gtk::Expander::new(Some("SSH 高级选项"));
-    let ssh_grid = grid();
-    let key = entry(&initial.private_key_path, "OpenSSH 私钥路径");
-    let key_password = secret(&initial.passphrase, "私钥口令（可选）");
-    let jump = entry(&initial.proxy_jump, "user@jump.example.com:22");
-    let remote = entry(&initial.start_directory, "默认使用远程主目录");
-    let x11 = gtk::CheckButton::with_label("允许 X11 转发");
-    x11.set_active(initial.x11);
-    let forward = gtk::CheckButton::with_label("转发 SSH agent（仅用于可信主机）");
-    forward.set_active(initial.agent_forward);
-    let enable_ssh = gtk::CheckButton::with_label("打开 SSH 终端");
-    let enable_sftp = gtk::CheckButton::with_label("启用图形 SFTP");
-    enable_ssh.set_active(initial.enable_ssh != Some(false));
-    enable_sftp.set_active(initial.enable_sftp != Some(false));
-    ui::field(&ssh_grid, 0, "私钥", &key);
-    ui::field(&ssh_grid, 1, "口令", &key_password);
-    ui::field(&ssh_grid, 2, "跳板机", &jump);
-    ui::field(&ssh_grid, 3, "远程目录", &remote);
-    ui::field(&ssh_grid, 4, "会话", &enable_ssh);
-    ui::field(&ssh_grid, 5, "文件", &enable_sftp);
-    ui::field(&ssh_grid, 6, "X11", &x11);
-    ui::field(&ssh_grid, 7, "Agent", &forward);
-    ssh.add(&ssh_grid);
-    network.attach(&ssh, 0, 7, 2, 1);
+    network.pack_start(&view, false, false, 0);
     details.add_named(&network, "network");
 
-    let local_form = grid();
-    let shell = entry(&initial.exec_linux, "留空使用全局 Shell");
+    // 3b. Local page ----------------------------------------------------------
+    let local_form = vbox(14);
+    let shell = entry(&initial.exec_linux, "留空使用全局默认 Shell");
     let args = gtk::TextView::new();
     args.set_monospace(true);
-    args.set_size_request(-1, 70);
+    args.set_size_request(-1, 72);
     args.buffer()
         .expect("text buffer")
         .set_text(&initial.exec_linux_args.join("\n"));
-    ui::field(&local_form, 0, "Shell", &shell);
-    ui::field(&local_form, 1, "参数（每行一个）", &args);
+    let args_wrap = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+    args_wrap.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    args_wrap.set_size_request(-1, 72);
+    args_wrap.add(&args);
+    ui::class(&args_wrap, "notes-field");
+    local_form.pack_start(&modal_field("默认 Shell", false, &shell), false, false, 0);
+    local_form.pack_start(
+        &modal_field("启动参数（每行一个）", false, &args_wrap),
+        false,
+        false,
+        0,
+    );
     details.add_named(&local_form, "local");
-    let web = grid();
+
+    // 3c. Web page ------------------------------------------------------------
+    let web = vbox(14);
     let url = entry(&initial.url, "https://example.com");
-    ui::field(&web, 0, "网页地址", &url);
+    web.pack_start(&modal_field("网页地址", true, &url), false, false, 0);
     details.add_named(&web, "web");
-    let serial = grid();
-    let device = entry(&initial.path, "/dev/ttyUSB0");
+
+    // 3d. Serial page ---------------------------------------------------------
+    let serial = vbox(14);
+    let device = entry(
+        &initial.path,
+        if cfg!(windows) {
+            "COM3"
+        } else if cfg!(target_os = "macos") {
+            "/dev/cu.usbserial"
+        } else {
+            "/dev/ttyUSB0"
+        },
+    );
     let baud = gtk::SpinButton::with_range(50.0, 4_000_000.0, 1.0);
     baud.set_value(f64::from(if initial.baud_rate == 0 {
         9600
     } else {
         initial.baud_rate
     }));
+    let serial_top = hbox(12);
+    serial_top.set_homogeneous(true);
+    serial_top.pack_start(&modal_field("串口设备", true, &device), true, true, 0);
+    serial_top.pack_start(&modal_field("波特率", false, &baud), true, true, 0);
+    serial.pack_start(&serial_top, false, false, 0);
+
     let bits = combo(
         &[("5", "5"), ("6", "6"), ("7", "7"), ("8", "8")],
         &initial.data_bits.max(5).to_string(),
@@ -310,6 +331,12 @@ pub fn connection(
         &initial.stop_bits.to_string(),
         "1",
     );
+    let serial_r2 = hbox(12);
+    serial_r2.set_homogeneous(true);
+    serial_r2.pack_start(&modal_field("数据位", false, &bits), true, true, 0);
+    serial_r2.pack_start(&modal_field("停止位", false, &stop), true, true, 0);
+    serial.pack_start(&serial_r2, false, false, 0);
+
     let parity = combo(
         &[("none", "无"), ("even", "偶校验"), ("odd", "奇校验")],
         &initial.parity,
@@ -330,6 +357,12 @@ pub fn connection(
         },
         "none",
     );
+    let serial_r3 = hbox(12);
+    serial_r3.set_homogeneous(true);
+    serial_r3.pack_start(&modal_field("校验位", false, &parity), true, true, 0);
+    serial_r3.pack_start(&modal_field("流控", false, &flow), true, true, 0);
+    serial.pack_start(&serial_r3, false, false, 0);
+
     let tx = combo(
         &[("cr", "CR"), ("lf", "LF"), ("crlf", "CRLF")],
         match initial.tx_line_ending.as_str() {
@@ -342,94 +375,273 @@ pub fn connection(
     let rx = combo(
         &[
             ("none", "原样"),
-            ("lf_to_crlf", "LF → CRLF"),
-            ("cr_to_crlf", "CR → CRLF"),
+            ("crlf", "LF → CRLF"),
+            ("cr", "CR → CRLF"),
+            ("auto", "自动"),
         ],
         &initial.rx_line_ending,
         "none",
     );
-    ui::field(&serial, 0, "设备路径", &device);
-    ui::field(&serial, 1, "波特率", &baud);
-    ui::field(&serial, 2, "数据位", &bits);
-    ui::field(&serial, 3, "停止位", &stop);
-    ui::field(&serial, 4, "校验", &parity);
-    ui::field(&serial, 5, "流控", &flow);
-    ui::field(&serial, 6, "发送换行", &tx);
-    ui::field(&serial, 7, "接收换行", &rx);
+    let serial_r4 = hbox(12);
+    serial_r4.set_homogeneous(true);
+    serial_r4.pack_start(&modal_field("发送换行", false, &tx), true, true, 0);
+    serial_r4.pack_start(&modal_field("接收换行", false, &rx), true, true, 0);
+    serial.pack_start(&serial_r4, false, false, 0);
     details.add_named(&serial, "serial");
+
     form.pack_start(&details, false, false, 0);
-    let folders = grid();
+
+    // 4. Group selector -------------------------------------------------------
+    let group = gtk::ComboBoxText::with_entry();
+    for name in groups {
+        group.append(Some(name), name);
+    }
+    if initial.group.is_empty() {
+        if let Some(entry) = group.child().and_then(|w| w.downcast::<gtk::Entry>().ok()) {
+            entry.set_placeholder_text(Some("未分组"));
+        }
+    } else if !group.set_active_id(Some(&initial.group))
+        && let Some(entry) = group.child().and_then(|w| w.downcast::<gtk::Entry>().ok())
+    {
+        entry.set_text(&initial.group);
+    }
+    form.pack_start(&modal_field("分组", false, &group), false, false, 0);
+
+    // 5. Connection mode (Direct / SSH Jump / Proxy) --------------------------
+    let initial_conn = if !initial.proxy_jump.trim().is_empty() {
+        1u8
+    } else if !initial.proxy.trim().is_empty() {
+        2u8
+    } else {
+        0u8
+    };
+    let conn_mode = Rc::new(Cell::new(initial_conn)); // 0=direct, 1=jump, 2=proxy
+    let conn_track = segmented_track();
+    let conn_btn_direct = segmented_button("直接连接");
+    let conn_btn_jump = segmented_button("SSH 跳板");
+    let conn_btn_proxy = segmented_button("代理访问");
+    for btn in [&conn_btn_direct, &conn_btn_jump, &conn_btn_proxy] {
+        conn_track.pack_start(btn, true, true, 0);
+    }
+    let jump = entry(&initial.proxy_jump, "例如: user@jump.example.com:22");
+    let jump_field = modal_field("SSH 跳板机", false, &jump);
+    let (session_proxy_box, session_proxy) =
+        secret_with_toggle(&initial.proxy, "留空继承全局代理，如 socks5://127.0.0.1:1080");
+    session_proxy.set_input_purpose(gtk::InputPurpose::Url);
+    let proxy_field = modal_field("连接代理", false, &session_proxy_box);
+
+    let conn_section = vbox(10);
+    conn_section.pack_start(&modal_field("连接方式", false, &conn_track), false, false, 0);
+    conn_section.pack_start(&jump_field, false, false, 0);
+    conn_section.pack_start(&proxy_field, false, false, 0);
+    form.pack_start(&conn_section, false, false, 0);
+
+    // 6. Notes with placeholder overlay ---------------------------------------
+    let (notes_widget, description) =
+        notes_area(&initial.description, "可填写用途、环境、负责人等信息", 64);
+    form.pack_start(&modal_field("备注", false, &notes_widget), false, false, 0);
+
+    // 7. Advanced settings expander -------------------------------------------
+    let advanced = gtk::Expander::new(Some("高级设置"));
+    ui::class(&advanced, "modal-advanced");
+    let adv_box = vbox(12);
+    adv_box.set_margin_top(10);
+    let remote = entry(&initial.start_directory, "默认使用远程主目录");
     let local = entry(&initial.start_directory_local, "默认使用主目录");
-    ui::field(&folders, 0, "本地目录", &local);
-    form.pack_start(&folders, false, false, 0);
+    let dir_row = hbox(12);
+    dir_row.set_homogeneous(true);
+    let remote_field = modal_field("远程目录", false, &remote);
+    let local_field = modal_field("本地目录", false, &local);
+    dir_row.pack_start(&remote_field, true, true, 0);
+    dir_row.pack_start(&local_field, true, true, 0);
+    adv_box.pack_start(&dir_row, false, false, 0);
+
+    let ssh_toggles = vbox(8);
+    let enable_ssh = gtk::CheckButton::with_label("打开 SSH 终端");
+    let enable_sftp = gtk::CheckButton::with_label("启用图形 SFTP");
+    enable_ssh.set_active(initial.enable_ssh != Some(false));
+    enable_sftp.set_active(initial.enable_sftp != Some(false));
+    let x11 = gtk::CheckButton::with_label("允许 X11 转发");
+    x11.set_active(initial.x11);
+    let forward = gtk::CheckButton::with_label("转发 SSH agent（仅用于可信主机）");
+    forward.set_active(initial.agent_forward);
+    let toggle_r1 = hbox(16);
+    toggle_r1.pack_start(&enable_ssh, false, false, 0);
+    toggle_r1.pack_start(&enable_sftp, false, false, 0);
+    let toggle_r2 = hbox(16);
+    toggle_r2.pack_start(&x11, false, false, 0);
+    toggle_r2.pack_start(&forward, false, false, 0);
+    ssh_toggles.pack_start(&toggle_r1, false, false, 0);
+    ssh_toggles.pack_start(&toggle_r2, false, false, 0);
+    adv_box.pack_start(&ssh_toggles, false, false, 0);
+    advanced.add(&adv_box);
+    form.pack_start(&advanced, false, false, 0);
+
     let validation = wrapping("", "danger");
+    validation.set_no_show_all(true);
     form.pack_start(&validation, false, false, 0);
+
     let scroll = ui::scrolled();
     scroll.add(&form);
     content.pack_start(&scroll, true, true, 0);
-    let update = {
-        let (details, network, folders, port, validation, password) = (
-            details.clone(),
-            network.clone(),
-            folders.clone(),
-            port.clone(),
-            validation.clone(),
-            password.clone(),
-        );
-        move |kind: &gtk::ComboBoxText| {
-            let id = active(kind);
+
+    // Reactive visibility sync ------------------------------------------------
+    let sync_ui: Rc<dyn Fn()> = Rc::new({
+        let kind = kind.clone();
+        let primary_buttons = primary_buttons.clone();
+        let other_buttons = other_buttons.clone();
+        let other_track = other_track.clone();
+        let details = details.clone();
+        let auth_mode = auth_mode.clone();
+        let auth_section = auth_section.clone();
+        let auth_btn_manual = auth_btn_manual.clone();
+        let auth_btn_key = auth_btn_key.clone();
+        let auth_btn_none = auth_btn_none.clone();
+        let cred_row = cred_row.clone();
+        let user_field = user_field.clone();
+        let pass_field = pass_field.clone();
+        let key_section = key_section.clone();
+        let domain_field = domain_field.clone();
+        let secure = secure.clone();
+        let view = view.clone();
+        let conn_mode = conn_mode.clone();
+        let conn_section = conn_section.clone();
+        let conn_btn_direct = conn_btn_direct.clone();
+        let conn_btn_jump = conn_btn_jump.clone();
+        let conn_btn_proxy = conn_btn_proxy.clone();
+        let jump_field = jump_field.clone();
+        let proxy_field = proxy_field.clone();
+        let remote_field = remote_field.clone();
+        let local_field = local_field.clone();
+        let ssh_toggles = ssh_toggles.clone();
+        let advanced = advanced.clone();
+        let port = port.clone();
+        let password = password.clone();
+        let validation = validation.clone();
+        move || {
+            let id = active(&kind);
+            let is_other = is_other_protocol(&id);
+            for (btn_id, btn) in primary_buttons.borrow().iter() {
+                set_active_class(btn, (btn_id == "other" && is_other) || btn_id == &id);
+            }
+            other_track.set_visible(is_other);
+            if is_other {
+                other_track.show_all();
+                for (btn_id, btn) in other_buttons.borrow().iter() {
+                    set_active_class(btn, btn_id == &id);
+                }
+            }
+
+            let is_ssh = matches!(id.as_str(), "ssh" | "sftp");
+            let is_network = !matches!(id.as_str(), "local" | "serial" | "web");
             details.set_visible_child_name(match id.as_str() {
                 "local" | "serial" | "web" => &id,
                 _ => "network",
             });
-            for (row, visible) in [
-                (
-                    2,
-                    matches!(id.as_str(), "ssh" | "sftp" | "ftp" | "ftps" | "rdp"),
-                ),
-                (3, matches!(id.as_str(), "ssh" | "sftp" | "ftp" | "ftps")),
-                (4, id == "rdp"),
-                (5, id == "ftp"),
-                (6, matches!(id.as_str(), "vnc" | "spice")),
-                (7, matches!(id.as_str(), "ssh" | "sftp")),
-            ] {
-                for column in 0..=1 {
-                    if let Some(widget) = network.child_at(column, row) {
-                        widget.set_visible(visible);
-                    }
-                }
+
+            // Auth & credentials
+            let am = auth_mode.get();
+            auth_section.set_visible(is_ssh);
+            set_active_class(&auth_btn_manual, am == 0);
+            set_active_class(&auth_btn_key, am == 1);
+            set_active_class(&auth_btn_none, am == 2);
+
+            let show_user = matches!(id.as_str(), "ssh" | "sftp" | "ftp" | "ftps" | "rdp");
+            let show_pass = (is_ssh && am == 0) || matches!(id.as_str(), "ftp" | "ftps");
+            let show_key = is_ssh && am == 1;
+            cred_row.set_visible(show_user || show_pass);
+            cred_row.set_homogeneous(show_user && show_pass);
+            user_field.set_visible(show_user);
+            pass_field.set_visible(show_pass);
+            key_section.set_visible(show_key);
+            domain_field.set_visible(id == "rdp");
+            secure.set_visible(id == "ftp");
+            view.set_visible(matches!(id.as_str(), "vnc" | "spice"));
+
+            // Connection mode
+            conn_section.set_visible(is_network);
+            conn_btn_jump.set_visible(is_ssh);
+            let mut cm = conn_mode.get();
+            if cm == 1 && !is_ssh {
+                cm = 0;
+                conn_mode.set(0);
             }
+            set_active_class(&conn_btn_direct, cm == 0);
+            set_active_class(&conn_btn_jump, cm == 1);
+            set_active_class(&conn_btn_proxy, cm == 2);
+            jump_field.set_visible(is_network && is_ssh && cm == 1);
+            proxy_field.set_visible(is_network && cm == 2);
+
+            // Advanced settings
+            let show_local = matches!(id.as_str(), "ssh" | "sftp" | "local" | "ftp" | "ftps");
+            remote_field.set_visible(is_ssh);
+            local_field.set_visible(show_local);
+            ssh_toggles.set_visible(is_ssh);
+            advanced.set_visible(is_ssh || show_local);
+
             password.set_placeholder_text(Some(if matches!(id.as_str(), "ftp" | "ftps") {
                 "匿名连接可留空"
             } else {
                 "留空则连接时输入"
             }));
             port.set_placeholder_text(Some(&format!(
-                "默认 {}",
+                "{}",
                 Bookmark {
                     kind: id.clone(),
                     ..Bookmark::default()
                 }
                 .effective_port()
             )));
-            folders.set_visible(matches!(
-                id.as_str(),
-                "ssh" | "sftp" | "local" | "ftp" | "ftps"
-            ));
-            validation.set_text("");
+            validation.hide();
         }
-    };
-    kind.connect_changed(update.clone());
+    });
+
+    for (mode, btn) in [
+        (0u8, &auth_btn_manual),
+        (1u8, &auth_btn_key),
+        (2u8, &auth_btn_none),
+    ] {
+        let auth_mode = auth_mode.clone();
+        let sync = sync_ui.clone();
+        btn.connect_clicked(move |_| {
+            auth_mode.set(mode);
+            sync();
+        });
+    }
+    for (mode, btn) in [
+        (0u8, &conn_btn_direct),
+        (1u8, &conn_btn_jump),
+        (2u8, &conn_btn_proxy),
+    ] {
+        let conn_mode = conn_mode.clone();
+        let sync = sync_ui.clone();
+        btn.connect_clicked(move |_| {
+            conn_mode.set(mode);
+            sync();
+        });
+    }
+    {
+        let sync = sync_ui.clone();
+        kind.connect_changed(move |_| sync());
+    }
+
     dialog.show_all();
-    update(&kind);
+    sync_ui();
     if initial.protocol() == "ssh" && initial.host.is_empty() {
         host.grab_focus();
     }
+
     let result = loop {
         let response = dialog.run();
         if response == REMOVE {
-            if ui::confirm(parent, "删除连接书签？", "不会影响服务端和已打开的会话。")
-            {
+            if ui::confirm_action(
+                Some(parent.upcast_ref::<gtk::Window>()),
+                "删除连接书签？",
+                "不会影响服务端和已打开的会话。",
+                "取消",
+                "删除",
+                true,
+            ) {
                 break Some(ConnectionAction::Remove);
             }
             continue;
@@ -463,10 +675,7 @@ pub fn connection(
                 }
                 "serial" => {
                     bookmark.path = trimmed(&device);
-                    ensure!(
-                        std::path::Path::new(&bookmark.path).is_absolute(),
-                        "请输入绝对设备路径"
-                    );
+                    protocol::validate_serial_path(&bookmark.path)?;
                     bookmark.baud_rate = baud.value_as_int() as u32;
                     bookmark.data_bits = active(&bits).parse()?;
                     bookmark.stop_bits = active(&stop).parse()?;
@@ -493,22 +702,46 @@ pub fn connection(
                         n
                     };
                     bookmark.username = trimmed(&user);
-                    bookmark.proxy = trimmed(&session_proxy);
+                    let cm = conn_mode.get();
+                    bookmark.proxy = if cm == 2 {
+                        trimmed(&session_proxy)
+                    } else {
+                        String::new()
+                    };
                     proxy::validate(&bookmark.proxy)?;
-                    if matches!(bookmark.protocol(), "ssh" | "sftp" | "ftp" | "ftps") {
-                        bookmark.password = password.text().to_string();
-                    }
                     bookmark.domain = trimmed(&domain);
                     bookmark.secure = secure.is_active();
                     bookmark.view_only = view.is_active();
                     if matches!(bookmark.protocol(), "ssh" | "sftp") {
-                        let path = trimmed(&key);
-                        if path != initial.private_key_path {
-                            bookmark.private_key.clear();
+                        let am = auth_mode.get();
+                        match am {
+                            0 => {
+                                bookmark.password = password.text().to_string();
+                                bookmark.private_key_path.clear();
+                                bookmark.private_key.clear();
+                                bookmark.passphrase.clear();
+                            }
+                            1 => {
+                                bookmark.password.clear();
+                                let path = trimmed(&key);
+                                if path != initial.private_key_path {
+                                    bookmark.private_key.clear();
+                                }
+                                bookmark.private_key_path = path;
+                                bookmark.passphrase = key_password.text().to_string();
+                            }
+                            _ => {
+                                bookmark.password.clear();
+                                bookmark.private_key_path.clear();
+                                bookmark.private_key.clear();
+                                bookmark.passphrase.clear();
+                            }
                         }
-                        bookmark.private_key_path = path;
-                        bookmark.passphrase = key_password.text().to_string();
-                        bookmark.proxy_jump = trimmed(&jump);
+                        bookmark.proxy_jump = if cm == 1 {
+                            trimmed(&jump)
+                        } else {
+                            String::new()
+                        };
                         bookmark.start_directory = trimmed(&remote);
                         bookmark.x11 = x11.is_active();
                         bookmark.agent_forward = forward.is_active();
@@ -520,6 +753,8 @@ pub fn connection(
                                 || bookmark.enable_sftp != Some(false),
                             "至少启用终端或 SFTP"
                         );
+                    } else if matches!(bookmark.protocol(), "ftp" | "ftps") {
+                        bookmark.password = password.text().to_string();
                     }
                 }
             }
@@ -533,496 +768,11 @@ pub fn connection(
                     ConnectionAction::Connect(bookmark)
                 });
             }
-            Err(error) => validation.set_text(&ui::error_chain(&error)),
-        }
-    };
-    ui::dismiss(&dialog);
-    result
-}
-
-pub enum SettingsAction {
-    Apply(Box<WorkspaceData>),
-    Import,
-    Export,
-}
-
-pub fn settings(
-    parent: &gtk::ApplicationWindow,
-    current: &WorkspaceData,
-    directory: &std::path::Path,
-    wallpaper: &Wallpaper,
-) -> Option<SettingsAction> {
-    let dialog = ui::dialogue(
-        concat!("Miter 设置 · ", env!("CARGO_PKG_VERSION")),
-        parent,
-        &[
-            ("取消", CANCEL),
-            ("导入数据…", IMPORT),
-            ("导出备份…", EXPORT),
-            ("应用", ACCEPT),
-        ],
-    );
-    dialog.set_default_size(720, 640);
-    ui::class(&dialog, "settings-window");
-    let page = gtk::Notebook::new();
-    page.set_show_border(false);
-    page.set_margin_start(12);
-    page.set_margin_end(12);
-    page.set_margin_top(12);
-    page.set_margin_bottom(12);
-    let visual = grid();
-    ui::bounds(&visual, 22, 22, 22);
-    let style = combo(
-        &[("dark", "深色"), ("light", "浅色")],
-        if current.appearance.light {
-            "light"
-        } else {
-            "dark"
-        },
-        "dark",
-    );
-    let background = entry(&current.appearance.wallpaper, "本地图片路径或 https://…");
-    let browse = ui::icon_button("document-open-symbolic", "选择背景图片");
-    let background_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    background_box.pack_start(&background, true, true, 0);
-    background_box.pack_start(&browse, false, false, 0);
-    let clear = ui::icon_button("edit-clear-symbolic", "移除背景图片");
-    background_box.pack_start(&clear, false, false, 0);
-    let bg = background.clone();
-    clear.connect_clicked(move |_| bg.set_text(""));
-    let owner = dialog.downgrade();
-    let bg = background.clone();
-    browse.connect_clicked(move |_| {
-        if let Some(owner) = owner.upgrade()
-            && let Some(path) = choose_file(&owner, "选择背景图片", true)
-        {
-            bg.set_text(&path.to_string_lossy());
-        }
-    });
-    let opacity = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0., 100., 1.);
-    ui::class(&opacity, "wallpaper-opacity");
-    opacity.set_value(f64::from(current.appearance.wallpaper_opacity));
-    opacity.set_digits(0);
-    opacity.set_draw_value(true);
-    opacity.set_tooltip_text(Some("0% 隐藏背景图片，不影响文字和按钮。"));
-    ui::section(&visual, 0, "工作台");
-    ui::field(&visual, 1, "主题", &style);
-    ui::field(&visual, 2, "背景图片", &background_box);
-    ui::field(&visual, 3, "图片不透明度 %", &opacity);
-    // Keep the preview local to the appearance page, separate from its controls.
-    let preview_content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    preview_content.set_size_request(-1, 128);
-    let preview = std::rc::Rc::new(wallpaper.preview(&preview_content));
-    ui::class(preview.widget(), "settings-preview");
-    visual.attach(preview.widget(), 0, 4, 2, 1);
-    let global_proxy = gtk::CheckButton::with_label("启用全局代理");
-    global_proxy.set_active(current.enable_global_proxy);
-    let proxy_address = secret(&current.proxy, "socks5://127.0.0.1:1080");
-    proxy_address.set_input_purpose(gtk::InputPurpose::Url);
-    let preview_button = ui::action("预览图片", "view-refresh-symbolic");
-    let preview_status = wrapping("未使用背景图片", "tool-secondary");
-    let preview_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    preview_row.pack_start(&preview_button, false, false, 0);
-    preview_row.pack_start(&preview_status, true, true, 0);
-    visual.attach(&preview_row, 0, 5, 2, 1);
-    opacity.connect_value_changed({
-        let wallpaper = std::rc::Rc::downgrade(&preview);
-        move |slider| {
-            if let Some(wallpaper) = wallpaper.upgrade() {
-                wallpaper.set_opacity(slider.value().round() as u8);
-            }
-        }
-    });
-    let refresh_preview = std::rc::Rc::new({
-        let wallpaper = std::rc::Rc::downgrade(&preview);
-        let opacity = opacity.downgrade();
-        let path = background.downgrade();
-        let label = preview_status.downgrade();
-        let enabled = global_proxy.downgrade();
-        let proxy_address = proxy_address.downgrade();
-        move || {
-            let (Some(wallpaper), Some(path), Some(opacity), Some(label)) = (
-                wallpaper.upgrade(),
-                path.upgrade(),
-                opacity.upgrade(),
-                label.upgrade(),
-            ) else {
-                return;
-            };
-            let appearance = crate::model::Appearance {
-                wallpaper: trimmed(&path),
-                wallpaper_opacity: opacity.value().round() as u8,
-                ..crate::model::Appearance::initial()
-            };
-            label.set_text(if appearance.wallpaper.is_empty() {
-                "未使用背景图片"
-            } else {
-                "图片不透明度实时预览"
-            });
-            wallpaper
-                .widget()
-                .set_visible(!appearance.wallpaper.is_empty());
-            let label = label.downgrade();
-            let proxy = enabled
-                .upgrade()
-                .filter(|toggle| toggle.is_active())
-                .and_then(|_| proxy_address.upgrade())
-                .map(|entry| Zeroizing::new(trimmed(&entry)));
-            wallpaper.apply(
-                &appearance,
-                proxy.as_ref().map(|address| address.as_str()),
-                move |result| {
-                    if let Some(label) = label.upgrade() {
-                        match result {
-                            Ok(()) => label.set_text("背景预览"),
-                            Err(error) => label.set_text(&format!("无法预览图片：{error}")),
-                        }
-                    }
-                },
-            );
-        }
-    });
-    preview_button.connect_clicked({
-        let refresh = refresh_preview.clone();
-        move |_| refresh()
-    });
-    background.connect_activate({
-        let refresh = refresh_preview.clone();
-        move |_| refresh()
-    });
-    background.connect_changed({
-        let refresh = refresh_preview.clone();
-        move |entry| {
-            // Preview file selection/removal, but don't fetch arbitrary URLs as they are typed.
-            let path = entry.text();
-            if path.is_empty()
-                || (std::path::Path::new(path.as_str()).is_absolute()
-                    && std::path::Path::new(path.as_str()).is_file())
-            {
-                refresh();
-            }
-        }
-    });
-    // The preview starts empty so opening Settings shows the current image.
-    preview.widget().connect_map({
-        let refresh = refresh_preview.clone();
-        move |_| refresh()
-    });
-    refresh_preview();
-
-    let session = grid();
-    ui::bounds(&session, 22, 22, 22);
-    let font = entry(&current.appearance.font, "Monospace");
-    let size = spin(8., 42., current.appearance.font_size as f64);
-    let scrollback = spin(100., 200_000., current.appearance.scrollback as f64);
-    let blink = gtk::CheckButton::with_label("闪烁光标");
-    blink.set_active(current.appearance.cursor_blink);
-    let cursor = combo(
-        &[("block", "方块"), ("bar", "竖线"), ("underline", "下划线")],
-        &current.appearance.cursor_shape,
-        "block",
-    );
-    let shell = entry(&current.shell, "留空使用 $SHELL");
-    let shell_args = gtk::TextView::new();
-    shell_args.set_monospace(true);
-    shell_args.set_size_request(-1, 65);
-    shell_args
-        .buffer()
-        .expect("text buffer")
-        .set_text(&current.shell_args.join("\n"));
-    let directory_edit = entry(&current.local_directory, "默认使用主目录");
-    let auto = gtk::CheckButton::with_label("启动时打开本地终端");
-    auto.set_active(current.auto_local);
-    ui::section(&session, 0, "终端字体与行为");
-    ui::field(&session, 1, "字体", &font);
-    ui::field(&session, 2, "字号", &size);
-    ui::field(&session, 3, "保留行数", &scrollback);
-    ui::field(&session, 4, "光标", &cursor);
-    ui::field(&session, 5, "动画", &blink);
-    ui::section(&session, 6, "本地会话");
-    ui::field(&session, 7, "默认 Shell", &shell);
-    ui::field(&session, 8, "参数（每行一个）", &shell_args);
-    ui::field(&session, 9, "默认目录", &directory_edit);
-    ui::field(&session, 10, "启动", &auto);
-
-    let startup = vbox_for_settings();
-    let restore = gtk::CheckButton::with_label("恢复上次关闭时的标签页");
-    restore.set_active(current.restore_tabs);
-    startup.pack_start(&restore, false, false, 0);
-    startup.pack_start(
-        &wrapping(
-            "可以选择启动时打开的书签。恢复标签页开启时，优先恢复上次打开的本地终端和书签。",
-            "dialog-description",
-        ),
-        false,
-        false,
-        0,
-    );
-    let shortcuts = vbox_for_settings();
-    let mut picks = Vec::new();
-    for bookmark in &current.bookmarks {
-        if bookmark.id.is_empty() {
-            continue;
-        }
-        let pick = gtk::CheckButton::with_label(bookmark.label());
-        pick.set_active(current.startup_bookmarks.contains(&bookmark.id));
-        shortcuts.pack_start(&pick, false, false, 0);
-        picks.push((&bookmark.id, pick));
-    }
-    if picks.is_empty() {
-        shortcuts.pack_start(&ui::text("暂无可选书签", "muted"), false, false, 0);
-    }
-    shortcuts.set_sensitive(!current.restore_tabs);
-    restore.connect_toggled({
-        let shortcuts = shortcuts.clone();
-        move |restore| shortcuts.set_sensitive(!restore.is_active())
-    });
-    startup.pack_start(&shortcuts, false, false, 0);
-    let startup_scroll = ui::scrolled();
-    startup_scroll.add(&startup);
-
-    let files = grid();
-    ui::bounds(&files, 22, 22, 22);
-    let hidden = gtk::CheckButton::with_label("显示点文件与隐藏目录");
-    hidden.set_active(current.show_hidden);
-    let split = gtk::CheckButton::with_label("SSH 会话打开后显示文件面板");
-    split.set_active(current.split_files);
-    let sidebar = gtk::CheckButton::with_label("隐藏左侧连接栏");
-    sidebar.set_active(current.sidebar_hidden);
-    ui::section(&files, 0, "文件与面板");
-    ui::field(&files, 1, "文件列表", &hidden);
-    ui::field(&files, 2, "分栏", &split);
-    ui::field(&files, 3, "连接栏", &sidebar);
-    ui::section(&files, 4, "数据位置");
-    files.attach(
-        &wrapping(&directory.display().to_string(), "muted"),
-        0,
-        5,
-        2,
-        1,
-    );
-    files.attach(&wrapping("可导入旧版 Misaki 或 electerm 的完整备份、书签导出，或可读取的 SQLite 配置。不会写入旧版配置。", "dialog-description"), 0, 6, 2, 1);
-    let general = grid();
-    ui::bounds(&general, 22, 22, 22);
-    let reveal = gtk::CheckButton::with_label("显示代理地址");
-    reveal.connect_toggled({
-        let entry = proxy_address.downgrade();
-        move |toggle| {
-            if let Some(entry) = entry.upgrade() {
-                entry.set_visibility(toggle.is_active());
-            }
-        }
-    });
-    let proxy_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    proxy_box.pack_start(&proxy_address, false, false, 0);
-    proxy_box.pack_start(&reveal, false, false, 0);
-    ui::section(&general, 0, "全局代理");
-    ui::field(&general, 1, "连接路由", &global_proxy);
-    ui::field(&general, 2, "代理地址", &proxy_box);
-    let proxy_hint = wrapping(
-        "适用于新建连接和网络背景。书签中的代理地址优先；不支持代理的连接不会改为直连。不会修改系统代理。",
-        "dialog-description",
-    );
-    general.attach(&proxy_hint, 0, 3, 2, 1);
-    let validation = wrapping("", "danger");
-    validation.set_no_show_all(true);
-    general.attach(&validation, 0, 4, 2, 1);
-    let general_scroll = ui::scrolled();
-    general_scroll.add(&general);
-
-    struct RuleRow {
-        keyword: gtk::Entry,
-        color: gtk::ColorButton,
-        row: gtk::Box,
-    }
-
-    let highlight_page = vbox_for_settings();
-    highlight_page.pack_start(&ui::text("关键字高亮", "section-kicker"), false, false, 0);
-    highlight_page.pack_start(
-        &wrapping(
-            "终端输出中出现的关键字会使用指定颜色标出。匹配不区分大小写，空关键字会被忽略。",
-            "dialog-description",
-        ),
-        false,
-        false,
-        0,
-    );
-    let rules = std::rc::Rc::new(std::cell::RefCell::new(Vec::<RuleRow>::new()));
-    let rule_list = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    let add_rule = std::rc::Rc::new({
-        let rules = rules.clone();
-        let rule_list = rule_list.clone();
-        move |keyword: &str, color: &str| {
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            let input = entry(keyword, "关键字，如 ERROR 或 timeout");
-            input.set_hexpand(true);
-            let rgba = gtk::gdk::RGBA::parse(if color.is_empty() { "#ffb340" } else { color })
-                .unwrap_or_else(|_| gtk::gdk::RGBA::parse("#ffb340").expect("default color"));
-            let picker = gtk::ColorButton::with_rgba(&rgba);
-            picker.set_tooltip_text(Some("高亮颜色"));
-            let remove = ui::lucide_button("trash-2", "移除关键字");
-            row.pack_start(&input, true, true, 0);
-            row.pack_start(&picker, false, false, 0);
-            row.pack_start(&remove, false, false, 0);
-            rule_list.pack_start(&row, false, false, 0);
-            row.show_all();
-            rules.borrow_mut().push(RuleRow {
-                keyword: input,
-                color: picker,
-                row: row.clone(),
-            });
-            let rules = rules.clone();
-            let rule_list = rule_list.clone();
-            let target = row.clone();
-            remove.connect_clicked(move |_| {
-                let mut list = rules.borrow_mut();
-                if let Some(index) = list.iter().position(|rule| rule.row == target) {
-                    let removed = list.remove(index);
-                    rule_list.remove(&removed.row);
-                }
-            });
-        }
-    });
-    for rule in &current.appearance.highlight_rules {
-        add_rule(&rule.keyword, &rule.color);
-    }
-    highlight_page.pack_start(&rule_list, false, false, 0);
-    let add_rule_button = ui::lucide_action("添加关键字", "plus", ui::Ink::Text);
-    let adder = add_rule.clone();
-    add_rule_button.connect_clicked(move |_| adder("", "#ffb340"));
-    add_rule_button.set_halign(gtk::Align::Start);
-    highlight_page.pack_start(&add_rule_button, false, false, 0);
-
-    let icons_page = vbox_for_settings();
-    icons_page.pack_start(&ui::text("主机图标", "section-kicker"), false, false, 0);
-    icons_page.pack_start(
-        &wrapping(
-            "主机图标会显示在左侧连接列表中，可在新建或编辑主机时选择。图标库支持上传 PNG、JPEG 或 WebP。",
-            "dialog-description",
-        ),
-        false,
-        false,
-        0,
-    );
-    let icon_strip = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    for id in [
-        "linux",
-        "ubuntu",
-        "debian",
-        "alpine",
-        "windows",
-        "aws",
-        "alibabacloud",
-        "docker",
-    ] {
-        if let Some(icon) = ui::host_icon(id, 26, directory) {
-            icon_strip.pack_start(&icon, false, false, 0);
-        }
-    }
-    icons_page.pack_start(&icon_strip, false, false, 0);
-    let browse_icons = ui::lucide_action("打开主机图标库…", "image", ui::Ink::Text);
-    let icon_owner: gtk::Window = dialog.clone().upcast();
-    let icon_folder = directory.to_path_buf();
-    browse_icons.connect_clicked(move |_| {
-        let _ = host_icon_picker(&icon_owner, "", &icon_folder);
-    });
-    browse_icons.set_halign(gtk::Align::Start);
-    icons_page.pack_start(&browse_icons, false, false, 0);
-
-    let mut pages: Vec<(&str, gtk::Widget)> = Vec::new();
-    pages.push(("外观", visual.clone().upcast()));
-    pages.push(("终端", session.clone().upcast()));
-    pages.push(("高亮", highlight_page.clone().upcast()));
-    pages.push(("文件与数据", files.clone().upcast()));
-    pages.push(("图标", icons_page.clone().upcast()));
-    for (label, widget) in pages {
-        let scrolled = ui::scrolled();
-        scrolled.add(&widget);
-        page.append_page(&scrolled, Some(&gtk::Label::new(Some(label))));
-    }
-    page.append_page(&startup_scroll, Some(&gtk::Label::new(Some("启动"))));
-    let general_page = page.append_page(&general_scroll, Some(&gtk::Label::new(Some("常规"))));
-    let cli = cli_settings::page(current.external_cli_enabled);
-    let cli_scroll = ui::scrolled();
-    cli_scroll.add(&cli.widget);
-    page.append_page(&cli_scroll, Some(&gtk::Label::new(Some("Miter CLI"))));
-    dialog.content_area().pack_start(&page, true, true, 0);
-    dialog.show_all();
-    // show_all() re-shows the preview frame; re-apply the empty/loaded state.
-    refresh_preview();
-    let response = loop {
-        let response = dialog.run();
-        if response != ACCEPT {
-            break response;
-        }
-        let address = trimmed(&proxy_address);
-        let check = if global_proxy.is_active() && address.is_empty() {
-            Err(anyhow::anyhow!("启用全局代理前，请填写代理地址。"))
-        } else if global_proxy.is_active() || address != current.proxy {
-            proxy::validate(&address)
-        } else {
-            Ok(())
-        };
-        match check {
-            Ok(()) => break response,
             Err(error) => {
-                validation.set_text(&error.to_string());
+                validation.set_text(&ui::error_chain(&error));
                 validation.show();
-                page.set_current_page(Some(general_page));
-                proxy_address.grab_focus();
             }
         }
-    };
-    let result = match response {
-        IMPORT => Some(SettingsAction::Import),
-        EXPORT => Some(SettingsAction::Export),
-        ACCEPT => {
-            let mut data = current.clone();
-            data.appearance.light = active(&style) == "light";
-            data.appearance.wallpaper = trimmed(&background);
-            data.appearance.wallpaper_opacity = opacity.value() as u8;
-            data.appearance.font = trimmed(&font);
-            if data.appearance.font.is_empty() {
-                data.appearance.font = "Monospace".into();
-            }
-            data.appearance.font_size = size.value_as_int() as u16;
-            data.appearance.scrollback = scrollback.value_as_int() as u32;
-            data.appearance.cursor_blink = blink.is_active();
-            data.appearance.cursor_shape = active(&cursor);
-            data.shell = trimmed(&shell);
-            data.shell_args = textview(&shell_args).lines().map(str::to_owned).collect();
-            data.local_directory = trimmed(&directory_edit);
-            data.show_hidden = hidden.is_active();
-            data.split_files = split.is_active();
-            data.auto_local = auto.is_active();
-            data.restore_tabs = restore.is_active();
-            data.startup_bookmarks = picks
-                .iter()
-                .filter(|(_, pick)| pick.is_active())
-                .map(|(id, _)| (*id).clone())
-                .take(32)
-                .collect();
-            data.sidebar_hidden = sidebar.is_active();
-            data.enable_global_proxy = global_proxy.is_active();
-            data.proxy = trimmed(&proxy_address);
-            data.external_cli_enabled = cli.enabled.is_active();
-            data.appearance.highlight_rules = rules
-                .borrow()
-                .iter()
-                .filter_map(|rule| {
-                    let keyword = rule.keyword.text().trim().to_string();
-                    if keyword.is_empty() {
-                        return None;
-                    }
-                    Some(HighlightRule {
-                        keyword,
-                        color: rgba_hex(rule.color.rgba()),
-                    })
-                })
-                .collect();
-            Some(SettingsAction::Apply(Box::new(data)))
-        }
-        _ => None,
     };
     ui::dismiss(&dialog);
     result
@@ -1035,15 +785,15 @@ pub fn prompt_text(
     initial: &str,
 ) -> Option<String> {
     let dialog = ui::dialogue(title, parent, &[("取消", CANCEL), ("确定", ACCEPT)]);
-    dialog.set_default_size(380, 150);
-    let form = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    ui::bounds(&form, 20, 20, 20);
-    form.pack_start(&ui::text(label, "field-label"), false, false, 0);
+    dialog.set_default_size(420, -1);
+    dialog.set_resizable(false);
+    let form = vbox(12);
+    ui::bounds(&form, 18, 22, 18);
     let input = entry(initial, "输入名称");
     if let Some(accessible) = input.accessible() {
         accessible.set_name(label);
     }
-    form.pack_start(&input, false, false, 0);
+    form.pack_start(&modal_field(label, true, &input), false, false, 0);
     dialog.content_area().add(&form);
     dialog.set_default_response(ACCEPT);
     dialog.show_all();
@@ -1061,11 +811,11 @@ pub fn prompt_text(
 /// Pick a built-in or uploaded host icon. Returns the icon id, empty for none.
 pub fn host_icon_picker(parent: &gtk::Window, current: &str, directory: &Path) -> Option<String> {
     let dialog = ui::dialogue("选择主机图标", parent, &[("取消", CANCEL)]);
-    dialog.set_default_size(600, 620);
+    dialog.set_default_size(580, 600);
     let selected = Rc::new(RefCell::new(current.to_string()));
     let content = dialog.content_area();
     content.set_spacing(12);
-    ui::bounds(&content, 16, 18, 16);
+    ui::bounds(&content, 16, 20, 16);
     content.pack_start(
         &ui::text(
             "为主机选择一个图标，也可以在连接列表中保持图标留空。",
@@ -1083,7 +833,8 @@ pub fn host_icon_picker(parent: &gtk::Window, current: &str, directory: &Path) -
     let scroll = ui::scrolled();
     scroll.add(&grid);
     content.pack_start(&scroll, true, true, 0);
-    let upload = ui::lucide_action("上传自定义图标…", "upload", ui::Ink::Text);
+    let upload = ui::lucide_action("上传自定义图标…", "upload", ui::Ink::Current);
+    upload.set_can_focus(false);
     ui::class(&upload, "host-icon-upload");
     let owner = dialog.downgrade();
     let selected2 = selected.clone();
@@ -1115,11 +866,12 @@ fn icon_choice(
     dialog: &gtk::Dialog,
 ) -> gtk::Button {
     let button = gtk::Button::new();
+    button.set_can_focus(false);
     ui::class(&button, "host-icon-choice");
     if *selected.borrow() == id {
         ui::class(&button, "selected");
     }
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 5);
+    let content = vbox(5);
     content.set_halign(gtk::Align::Center);
     image.set_halign(gtk::Align::Center);
     content.pack_start(&image, false, false, 0);
@@ -1151,16 +903,16 @@ fn fill_icon_grid(
         grid.remove(&child);
     }
     let mut items: Vec<gtk::Button> = Vec::new();
-    let none = ui::lucide("x", 26, ui::Ink::Muted);
+    let none = ui::lucide("x", 24, ui::Ink::Muted);
     items.push(icon_choice("", "无图标", none.upcast(), selected, dialog));
     for (id, label) in ui::HOST_ICONS {
-        if let Some(icon) = ui::host_icon(id, 30, directory) {
+        if let Some(icon) = ui::host_icon(id, 28, directory) {
             items.push(icon_choice(id, label, icon.upcast(), selected, dialog));
         }
     }
     for name in custom_icons(directory) {
         let id = format!("custom:{name}");
-        if let Some(icon) = ui::host_icon(&id, 30, directory) {
+        if let Some(icon) = ui::host_icon(&id, 28, directory) {
             let label = Path::new(&name)
                 .file_stem()
                 .map(|stem| stem.to_string_lossy().into_owned())
@@ -1174,7 +926,7 @@ fn fill_icon_grid(
     grid.show_all();
 }
 
-fn custom_icons(directory: &Path) -> Vec<String> {
+pub(crate) fn custom_icons(directory: &Path) -> Vec<String> {
     let folder = directory.join("icons");
     let Ok(entries) = fs::read_dir(&folder) else {
         return Vec::new();
@@ -1196,7 +948,7 @@ fn custom_icons(directory: &Path) -> Vec<String> {
     names
 }
 
-fn copy_icon(path: &Path, directory: &Path) -> Option<String> {
+pub(crate) fn copy_icon(path: &Path, directory: &Path) -> Option<String> {
     let pixbuf = gtk::gdk_pixbuf::Pixbuf::from_file(path).ok()?;
     if pixbuf.width() == 0 || pixbuf.height() == 0 {
         return None;
@@ -1215,12 +967,6 @@ fn copy_icon(path: &Path, directory: &Path) -> Option<String> {
     Some(name)
 }
 
-fn vbox_for_settings() -> gtk::Box {
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    ui::bounds(&content, 22, 22, 22);
-    content
-}
-
 pub fn import(parent: &gtk::ApplicationWindow, ready: impl FnOnce(Result<Import>) + 'static) {
     let dialog = ui::dialogue(
         "导入旧版数据",
@@ -1235,20 +981,27 @@ pub fn import(parent: &gtk::ApplicationWindow, ready: impl FnOnce(Result<Import>
     if detected.is_none() {
         dialog.set_response_sensitive(ACCEPT, false);
     }
+    dialog.set_default_size(480, -1);
+    dialog.set_resizable(false);
+    let form = vbox(14);
+    ui::bounds(&form, 18, 22, 18);
     let msg = wrapping(
         "选择原生版加密备份，或从旧版「设置 → 同步 → 导出」保存的数据。系统密钥环保护的旧数据请先在旧版解锁后导出。",
         "dialog-description",
     );
-    ui::bounds(&msg, 16, 18, 12);
-    dialog.content_area().add(&msg);
+    form.pack_start(&msg, false, false, 0);
     if let Some(path) = detected.as_ref() {
-        let location = wrapping(&path.display().to_string(), "muted");
-        ui::bounds(&location, 0, 18, 10);
-        dialog.content_area().add(&location);
+        let location = wrapping(&path.display().to_string(), "tool-mono");
+        form.pack_start(&location, false, false, 0);
     }
-    let phrase = secret("", "仅在备份已加密时输入密码");
-    ui::bounds(&phrase, 0, 18, 16);
-    dialog.content_area().add(&phrase);
+    let (phrase_box, phrase) = secret_with_toggle("", "仅在备份已加密时输入密码");
+    form.pack_start(
+        &modal_field("备份密码（如已加密）", false, &phrase_box),
+        false,
+        false,
+        0,
+    );
+    dialog.content_area().add(&form);
     dialog.show_all();
     let response = dialog.run();
     let password = Zeroizing::new(phrase.text().to_string());
@@ -1275,15 +1028,20 @@ pub fn export_credentials(parent: &gtk::ApplicationWindow) -> Option<(PathBuf, Z
         parent,
         &[("取消", CANCEL), ("选择保存位置…", ACCEPT)],
     );
-    let grid = grid();
-    ui::bounds(&grid, 14, 18, 12);
-    let first = secret("", "至少 10 个字符");
-    let second = secret("", "再次输入备份密码");
-    let status = wrapping("导入备份时需要此密码。请使用新的文件名保存。", "muted");
-    ui::field(&grid, 0, "备份密码", &first);
-    ui::field(&grid, 1, "确认密码", &second);
-    grid.attach(&status, 0, 2, 2, 1);
-    dialog.content_area().add(&grid);
+    dialog.set_default_size(460, -1);
+    dialog.set_resizable(false);
+    let form = vbox(14);
+    ui::bounds(&form, 18, 22, 18);
+    let (first_box, first) = secret_with_toggle("", "至少 10 个字符");
+    let (second_box, second) = secret_with_toggle("", "再次输入备份密码");
+    let status = wrapping(
+        "导入备份时需要此密码。请使用新的文件名保存。",
+        "dialog-description",
+    );
+    form.pack_start(&modal_field("备份密码", true, &first_box), false, false, 0);
+    form.pack_start(&modal_field("确认密码", true, &second_box), false, false, 0);
+    form.pack_start(&status, false, false, 0);
+    dialog.content_area().add(&form);
     dialog.set_default_response(ACCEPT);
     dialog.show_all();
     let password = loop {
@@ -1291,6 +1049,7 @@ pub fn export_credentials(parent: &gtk::ApplicationWindow) -> Option<(PathBuf, Z
             break None;
         }
         if first.text().chars().count() < 10 || first.text() != second.text() {
+            ui::class(&status, "danger");
             status.set_text("请输入至少 10 个字符，两次密码须一致。");
             continue;
         }
@@ -1334,16 +1093,17 @@ pub fn commands(
             ("在当前终端运行", ACCEPT),
         ],
     );
+    dialog.set_default_size(520, 460);
     let content = dialog.content_area();
-    content.set_spacing(8);
-    ui::bounds(&content, 14, 16, 10);
+    content.set_spacing(14);
+    ui::bounds(&content, 18, 22, 16);
     let picker = gtk::ComboBoxText::new();
-    let title = entry("", "命令名称");
-    let command = gtk::TextView::new();
+    let title = entry("", "例如: 重启 Nginx");
+    let (cmd_widget, command) = notes_area("", "输入要发送到终端的命令…", 112);
     command.set_monospace(true);
     command.set_wrap_mode(gtk::WrapMode::Char);
-    command.set_size_request(-1, 85);
-    let items = std::rc::Rc::new(std::cell::RefCell::new(source.to_vec()));
+
+    let items = Rc::new(RefCell::new(source.to_vec()));
     let update = |picker: &gtk::ComboBoxText, list: &[QuickCommand]| {
         picker.remove_all();
         picker.append_text("新建命令");
@@ -1361,13 +1121,16 @@ pub fn commands(
         false,
         0,
     );
-    content.pack_start(&picker, false, false, 0);
-    content.pack_start(&title, false, false, 0);
-    let scroll = ui::scrolled();
-    scroll.add(&command);
-    content.pack_start(&scroll, true, true, 0);
-    let remove = gtk::Button::with_label("从列表移除");
+    content.pack_start(&modal_field("选择命令", false, &picker), false, false, 0);
+    content.pack_start(&modal_field("命令名称", true, &title), false, false, 0);
+    content.pack_start(&modal_field("命令内容", true, &cmd_widget), true, true, 0);
+
+    let remove = ui::lucide_action("从列表移除", "trash-2", ui::Ink::Current);
+    remove.set_can_focus(false);
+    remove.set_halign(gtk::Align::Start);
+    ui::class(&remove, "danger-action");
     content.pack_start(&remove, false, false, 0);
+
     let (name, out, list, remove_button) = (
         title.clone(),
         command.clone(),
@@ -1436,12 +1199,127 @@ pub fn commands(
     result
 }
 
-fn grid() -> gtk::Grid {
-    let grid = gtk::Grid::new();
-    grid.set_column_spacing(18);
-    grid.set_row_spacing(11);
-    grid
+// Form helpers ----------------------------------------------------------------
+
+fn is_other_protocol(id: &str) -> bool {
+    OTHER_PROTOCOLS.iter().any(|(other, _)| *other == id)
 }
+
+fn hbox(spacing: i32) -> gtk::Box {
+    gtk::Box::new(gtk::Orientation::Horizontal, spacing)
+}
+
+fn vbox(spacing: i32) -> gtk::Box {
+    gtk::Box::new(gtk::Orientation::Vertical, spacing)
+}
+
+fn modal_field<W: IsA<gtk::Widget>>(title: &str, required: bool, control: &W) -> gtk::Box {
+    let container = vbox(6);
+    let label_row = hbox(4);
+    let label = ui::text(title, "modal-label");
+    label.set_xalign(0.0);
+    label_row.pack_start(&label, false, false, 0);
+    if required {
+        let star = ui::text("*", "required-mark");
+        label_row.pack_start(&star, false, false, 0);
+    }
+    container.pack_start(&label_row, false, false, 0);
+    control.set_hexpand(true);
+    container.pack_start(control, false, false, 0);
+    container
+}
+
+fn segmented_track() -> gtk::Box {
+    let track = hbox(3);
+    track.set_homogeneous(true);
+    ui::class(&track, "segmented-track");
+    track
+}
+
+fn segmented_button(label: &str) -> gtk::Button {
+    let btn = gtk::Button::with_label(label);
+    btn.set_can_focus(false);
+    btn.set_focus_on_click(false);
+    ui::class(&btn, "segmented-btn");
+    btn
+}
+
+fn set_active_class(widget: &impl IsA<gtk::Widget>, active: bool) {
+    if active {
+        ui::class(widget, "active");
+    } else {
+        widget.style_context().remove_class("active");
+    }
+}
+
+fn secret_with_toggle(text: &str, placeholder: &str) -> (gtk::Box, gtk::Entry) {
+    let container = hbox(0);
+    ui::class(&container, "password-box");
+    let input = entry(text, placeholder);
+    input.set_visibility(false);
+    input.set_input_purpose(gtk::InputPurpose::Password);
+    ui::class(&input, "password-entry");
+    let toggle = ui::lucide_button_sized("eye", "显示或隐藏密码", 15);
+    toggle.set_can_focus(false);
+    ui::class(&toggle, "password-toggle");
+    let visible = Rc::new(Cell::new(false));
+    {
+        let input = input.clone();
+        let visible = visible.clone();
+        toggle.connect_clicked(move |btn| {
+            let next = !visible.get();
+            visible.set(next);
+            input.set_visibility(next);
+            for child in btn.children() {
+                btn.remove(&child);
+            }
+            btn.add(&ui::lucide(
+                if next { "eye-off" } else { "eye" },
+                15,
+                ui::Ink::Current,
+            ));
+            btn.show_all();
+        });
+    }
+    container.pack_start(&input, true, true, 0);
+    container.pack_end(&toggle, false, false, 0);
+    (container, input)
+}
+
+fn notes_area(initial: &str, placeholder: &str, height: i32) -> (gtk::Overlay, gtk::TextView) {
+    let view = gtk::TextView::new();
+    view.set_wrap_mode(gtk::WrapMode::WordChar);
+    view.set_size_request(-1, height);
+    let buffer = view.buffer().expect("text buffer");
+    buffer.set_text(initial);
+    let scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+    scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroll.set_size_request(-1, height);
+    scroll.add(&view);
+    ui::class(&scroll, "notes-field");
+
+    let overlay = gtk::Overlay::new();
+    overlay.add(&scroll);
+    let hint = ui::text(placeholder, "notes-placeholder");
+    hint.set_halign(gtk::Align::Start);
+    hint.set_valign(gtk::Align::Start);
+    hint.set_margin_start(11);
+    hint.set_margin_top(9);
+    hint.set_no_show_all(true);
+    hint.set_visible(initial.is_empty());
+    overlay.add_overlay(&hint);
+    overlay.set_overlay_pass_through(&hint, true);
+    {
+        let hint = hint.downgrade();
+        buffer.connect_changed(move |buf| {
+            if let Some(hint) = hint.upgrade() {
+                hint.set_visible(buf.char_count() == 0);
+            }
+        });
+    }
+    (overlay, view)
+}
+
 fn entry(text: &str, placeholder: &str) -> gtk::Entry {
     let input = gtk::Entry::new();
     input.set_text(text);
@@ -1449,30 +1327,16 @@ fn entry(text: &str, placeholder: &str) -> gtk::Entry {
     input.set_activates_default(true);
     input
 }
-fn secret(text: &str, placeholder: &str) -> gtk::Entry {
-    let input = entry(text, placeholder);
-    input.set_visibility(false);
-    input.set_input_purpose(gtk::InputPurpose::Password);
-    input
-}
+
 fn render_host_icon(button: &gtk::Button, id: &str, directory: &Path) {
     for child in button.children() {
         button.remove(&child);
     }
-    let image: gtk::Widget = ui::host_icon(id, 26, directory)
+    let image: gtk::Widget = ui::host_icon(id, 22, directory)
         .map(|icon| icon.upcast())
-        .unwrap_or_else(|| ui::lucide("server", 24, ui::Ink::Muted).upcast());
+        .unwrap_or_else(|| ui::lucide("image", 18, ui::Ink::Muted).upcast());
     button.add(&image);
     button.show_all();
-}
-
-fn rgba_hex(color: gtk::gdk::RGBA) -> String {
-    format!(
-        "#{:02x}{:02x}{:02x}",
-        (color.red() * 255.0).round() as u8,
-        (color.green() * 255.0).round() as u8,
-        (color.blue() * 255.0).round() as u8
-    )
 }
 
 fn group_text(combo: &gtk::ComboBoxText) -> String {
@@ -1508,11 +1372,6 @@ fn textview(view: &gtk::TextView) -> String {
         .unwrap_or_default()
         .into()
 }
-fn spin(min: f64, max: f64, value: f64) -> gtk::SpinButton {
-    let input = gtk::SpinButton::with_range(min, max, 1.);
-    input.set_value(value);
-    input
-}
 fn wrapping(text: &str, style: &str) -> gtk::Label {
     let label = ui::text(text, style);
     label.set_line_wrap(true);
@@ -1520,7 +1379,11 @@ fn wrapping(text: &str, style: &str) -> gtk::Label {
     label.set_max_width_chars(64);
     label
 }
-fn choose_file(parent: &impl IsA<gtk::Window>, title: &str, images: bool) -> Option<PathBuf> {
+pub(crate) fn choose_file(
+    parent: &impl IsA<gtk::Window>,
+    title: &str,
+    images: bool,
+) -> Option<PathBuf> {
     let chooser = gtk::FileChooserNative::new(
         Some(title),
         Some(parent),

@@ -1,0 +1,141 @@
+name: Native packages
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [build/native-packages, build/native-packages-macos, build/native-packages-windows]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-packages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ubuntu:
+    if: github.ref_name != 'build/native-packages-macos' && github.ref_name != 'build/native-packages-windows'
+    name: Ubuntu 24.04 x64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends libgtk-3-dev libvte-2.91-dev libssl-dev libsqlite3-dev dpkg-dev desktop-file-utils xvfb xauth dbus
+          rustup toolchain install 1.98.1 --profile minimal
+      - name: Build and verify Debian package
+        run: |
+          cargo +1.98.1 test --locked --bin miter -- file_backend::tests proxy::tests monitors::
+          cargo +1.98.1 build --locked --release --bin miter
+          version=$(target/release/miter --version)
+          version=${version#Miter }
+          packaging/linux/package.sh deb --binary target/release/miter --output-dir dist/ubuntu24.04 --version "$version"
+          package="dist/ubuntu24.04/miter_${version}_amd64.deb"
+          dpkg-deb --info "$package"
+          dpkg-deb --extract "$package" "$RUNNER_TEMP/miter-package"
+          desktop-file-validate "$RUNNER_TEMP/miter-package/usr/share/applications/miter.desktop"
+          xvfb-run -a dbus-run-session -- packaging/smoke-unix.sh "$RUNNER_TEMP/miter-package/usr/bin/miter" "$version"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: miter-ubuntu24.04-x64
+          path: dist/ubuntu24.04/*.deb
+          if-no-files-found: error
+          retention-days: 7
+
+  macos:
+    if: github.ref_name != 'build/native-packages-windows'
+    name: macOS 15+ Apple Silicon
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install native GTK and VTE
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          test "$(uname -m)" = arm64
+          brew install pkgconf gtk+3 vte3 openssl@3 sqlite librsvg adwaita-icon-theme hicolor-icon-theme gsettings-desktop-schemas
+          rustup toolchain install 1.98.1 --profile minimal
+          for formula in gtk+3 vte3 openssl@3 sqlite; do
+            prefixes="${prefixes:+$prefixes:}$(brew --prefix "$formula")/lib/pkgconfig"
+          done
+          echo "PKG_CONFIG_PATH=$prefixes" >> "$GITHUB_ENV"
+      - name: Build, package and start Miter.app
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '15.0'
+          RUSTFLAGS: '-C link-arg=-Wl,-headerpad_max_install_names'
+        run: |
+          cargo +1.98.1 test --locked --bin miter -- file_backend::tests proxy::tests monitors:: path_command::tests
+          cargo +1.98.1 build --locked --release --bin miter
+          version=$(target/release/miter --version)
+          version=${version#Miter }
+          packaging/macos/build-app.sh --binary target/release/miter --output-dir dist/macos --min-macos 15.0 --version "$version"
+          mountpoint="$RUNNER_TEMP/Miter disk image"
+          mkdir -p "$mountpoint"
+          hdiutil attach "dist/macos/Miter-$version-arm64.dmg" -readonly -nobrowse -mountpoint "$mountpoint"
+          trap 'hdiutil detach "$mountpoint"' EXIT
+          packaging/smoke-unix.sh "$mountpoint/Miter.app/Contents/MacOS/Miter" "$version"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: miter-macos-arm64
+          path: dist/macos/*.dmg
+          if-no-files-found: error
+          retention-days: 7
+
+  windows:
+    if: github.ref_name != 'build/native-packages-macos'
+    name: Windows x64 (native)
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            libarchive
+            jq
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-rust
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-gtk3
+            mingw-w64-ucrt-x86_64-librsvg
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-sqlite
+      - name: Build native Windows package
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          rustc --version --verbose
+          build_log=$(mktemp)
+          trap 'rm -f "$build_log"' EXIT
+          cargo build --locked --release --bin miter --message-format=json-render-diagnostics > "$build_log"
+          loader_dir=$(jq -r 'select(.reason == "build-script-executed" and (.package_id | test("#webview2-com-sys@"))) | .out_dir' "$build_log")
+          export MITER_WEBVIEW2_LOADER="$(cygpath -u "$loader_dir")/x64/WebView2Loader.dll"
+          test -f "$MITER_WEBVIEW2_LOADER"
+          export PATH="$(dirname "$MITER_WEBVIEW2_LOADER"):$PATH"
+          cargo test --locked --bin miter -- terminal::tests transport::tests file_backend::tests profile::tests monitors:: path_command::tests wallpaper::tests
+          version=$(target/release/miter.exe --version | tr -d '\r')
+          packaging/windows/package.sh target/release/miter.exe dist/windows "${version#Miter }"
+      - name: Smoke-test extracted Windows package
+        shell: pwsh
+        run: |
+          $archives = @(Get-ChildItem -LiteralPath dist/windows -Filter 'Miter-*-windows-x64.zip')
+          if ($archives.Count -ne 1 -or $archives[0].Name -notmatch '^Miter-([0-9.]+)-windows-x64\.zip$') { throw 'Expected a single Windows package' }
+          packaging/windows/smoke.ps1 -Archive $archives[0].FullName -Version $Matches[1]
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: miter-windows-x64
+          path: dist/windows/*.zip
+          if-no-files-found: error
+          retention-days: 7

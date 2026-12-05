@@ -18,6 +18,8 @@ use std::{
     time::Duration,
 };
 
+#[cfg(windows)]
+use crate::transport::exec_args_merged;
 use crate::transport::{Endpoint, exec, exec_args};
 use crate::ui;
 
@@ -28,6 +30,16 @@ const INVENTORY_TIMEOUT: Duration = Duration::from_secs(20);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(60);
 const LOG_TIMEOUT: Duration = Duration::from_secs(20);
 const STATS_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Windows resolves the CLI through PATH without a shell; other platforms
+/// keep the Unix name so lifecycle argv stays identical to the old path.
+fn docker_program(endpoint: &Endpoint) -> &'static str {
+    if cfg!(windows) && matches!(endpoint, Endpoint::Local) {
+        "docker.exe"
+    } else {
+        "docker"
+    }
+}
 /// Docker writes container stdout and stderr on two separate streams. The
 /// `sh` wrapper only merges those streams; the container ID is passed as a
 /// positional argument and is never interpolated into this script.
@@ -309,11 +321,10 @@ pub(super) struct DockerPane {
 
 impl DockerPane {
     pub(super) fn new(endpoint: Endpoint) -> Rc<Self> {
-        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
         ui::class(&root, "tool-panel");
         root.set_size_request(260, -1);
-        ui::bounds(&root, 6, 8, 6);
-
+        ui::bounds(&root, 10, 12, 10);
         let (header, subtitle, refresh_button) = heading(Tool::Docker, "读取中…");
         root.pack_start(&header, false, false, 0);
 
@@ -1003,9 +1014,103 @@ impl DockerPane {
 // Snapshot collection and parsing
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
+fn collect_snapshot(endpoint: &Endpoint) -> ui::TaskResult<Snapshot> {
+    if matches!(endpoint, Endpoint::Local) {
+        return collect_snapshot_windows(endpoint);
+    }
+    let output = exec(endpoint, INVENTORY_SCRIPT, INVENTORY_TIMEOUT)?;
+    parse_snapshot(&output)
+}
+
+#[cfg(not(windows))]
 fn collect_snapshot(endpoint: &Endpoint) -> ui::TaskResult<Snapshot> {
     let output = exec(endpoint, INVENTORY_SCRIPT, INVENTORY_TIMEOUT)?;
     parse_snapshot(&output)
+}
+
+/// Windows has no `sh`, so every inventory section is a literal `docker.exe`
+/// argv call assembled into the same marker format `parse_snapshot` expects.
+#[cfg(windows)]
+fn collect_snapshot_windows(endpoint: &Endpoint) -> ui::TaskResult<Snapshot> {
+    let docker_version = exec_args(
+        endpoint,
+        "docker.exe",
+        &["version", "--format", "{{.Server.Version}}"],
+        INVENTORY_TIMEOUT,
+    )
+    .map(|output| first_line(&output))
+    .unwrap_or_default();
+    if docker_version.is_empty() {
+        anyhow::bail!(
+            "未检测到 Docker 数据：Docker 可能未安装、守护进程未运行，或当前用户无权访问。"
+        );
+    }
+
+    let compose_version = exec_args(
+        endpoint,
+        "docker.exe",
+        &["compose", "version", "--short"],
+        INVENTORY_TIMEOUT,
+    )
+    .or_else(|_| {
+        exec_args(
+            endpoint,
+            "docker-compose.exe",
+            &["version", "--short"],
+            INVENTORY_TIMEOUT,
+        )
+    })
+    .map(|output| first_version_line(&output))
+    .ok()
+    .filter(|version| !version.is_empty());
+
+    let containers = parse_json_lines(&docker_section(
+        endpoint,
+        &["ps", "-a", "--no-trunc", "--format", "{{json .}}"],
+    )?)
+    .iter()
+    .filter_map(parse_container)
+    .collect();
+    let volumes = parse_json_lines(&docker_section(
+        endpoint,
+        &["volume", "ls", "--format", "{{json .}}"],
+    )?)
+    .iter()
+    .filter_map(parse_volume)
+    .collect();
+    let images = parse_json_lines(&docker_section(
+        endpoint,
+        &["images", "--no-trunc", "--format", "{{json .}}"],
+    )?)
+    .iter()
+    .filter_map(parse_image)
+    .collect();
+    let networks = parse_json_lines(&docker_section(
+        endpoint,
+        &["network", "ls", "--format", "{{json .}}"],
+    )?)
+    .iter()
+    .filter_map(parse_network)
+    .collect();
+
+    Ok(Snapshot {
+        docker_version,
+        compose_version,
+        containers,
+        volumes,
+        images,
+        networks,
+    })
+}
+
+#[cfg(windows)]
+fn docker_section(endpoint: &Endpoint, args: &[&str]) -> ui::TaskResult<String> {
+    let output = exec_args(endpoint, "docker.exe", args, INVENTORY_TIMEOUT)?;
+    if output.trim_end().ends_with("[输出已截断]") {
+        anyhow::bail!("Docker 清单不完整，已停止显示和控制容器。");
+    }
+    Ok(output)
 }
 
 fn parse_snapshot(source: &str) -> anyhow::Result<Snapshot> {
@@ -1391,7 +1496,7 @@ impl DockerPane {
             move || {
                 let args = image_remove_args(&id)
                     .ok_or_else(|| anyhow::anyhow!("镜像 ID 不完整，已拒绝删除。"))?;
-                exec_args(&endpoint, "docker", &args, ACTION_TIMEOUT).map(|_| ())
+                exec_args(&endpoint, docker_program(&endpoint), &args, ACTION_TIMEOUT).map(|_| ())
             },
             move |result| {
                 let Some(pane) = weak.upgrade() else {
@@ -1588,7 +1693,7 @@ impl DockerPane {
             move || {
                 let args = action.args(&work_ids);
                 let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                exec_args(&endpoint, "docker", &refs, ACTION_TIMEOUT)
+                exec_args(&endpoint, docker_program(&endpoint), &refs, ACTION_TIMEOUT)
             },
             move |result| {
                 let Some(pane) = weak.upgrade() else {
@@ -1811,6 +1916,15 @@ impl DockerPane {
         let weak = Rc::downgrade(self);
         ui::background_work(
             move || {
+                #[cfg(windows)]
+                if matches!(&endpoint, Endpoint::Local) {
+                    return exec_args_merged(
+                        &endpoint,
+                        "docker.exe",
+                        &["logs", "--tail", "200", work_id.as_str()],
+                        LOG_TIMEOUT,
+                    );
+                }
                 let args = log_args(work_id.as_str());
                 exec_args(&endpoint, "sh", &args, LOG_TIMEOUT)
             },
@@ -1878,7 +1992,7 @@ impl DockerPane {
                     "{{.CPUPerc}}|{{.MemUsage}}|{{.NetIO}}|{{.BlockIO}}|{{.PIDs}}",
                     work_id.as_str(),
                 ];
-                exec_args(&endpoint, "docker", &args, STATS_TIMEOUT)
+                exec_args(&endpoint, docker_program(&endpoint), &args, STATS_TIMEOUT)
             },
             move |result| {
                 let Some(pane) = weak.upgrade() else {
@@ -1928,6 +2042,8 @@ impl DockerPane {
             &[("关闭", gtk::ResponseType::Close)],
         );
         dialog.set_default_size(760, 520);
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        ui::bounds(&body, 16, 20, 16);
         let view = gtk::TextView::new();
         view.set_editable(false);
         view.set_cursor_visible(false);
@@ -1944,7 +2060,9 @@ impl DockerPane {
         let scrolled = gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
         scrolled.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
         scrolled.add(&view);
-        dialog.content_area().pack_start(&scrolled, true, true, 0);
+        ui::class(&scrolled, "notes-field");
+        body.pack_start(&scrolled, true, true, 0);
+        dialog.content_area().pack_start(&body, true, true, 0);
         dialog.show_all();
         self.dialog_open.set(true);
         dialog.run();
@@ -1965,9 +2083,9 @@ impl DockerPane {
         let dialog = ui::dialogue("容器详情", &window, &[("关闭", gtk::ResponseType::Close)]);
         dialog.set_default_size(520, -1);
         let grid = gtk::Grid::new();
-        grid.set_row_spacing(6);
-        grid.set_column_spacing(14);
-        ui::bounds(&grid, 8, 10, 10);
+        grid.set_row_spacing(10);
+        grid.set_column_spacing(16);
+        ui::bounds(&grid, 16, 20, 16);
         let mut row = 0;
 
         let fields = [

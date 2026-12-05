@@ -4,14 +4,22 @@ mod file_backend;
 mod files;
 mod model;
 mod monitors;
+#[cfg_attr(windows, path = "path_command_windows.rs")]
 mod path_command;
 mod profile;
 mod protocol;
 mod proxy;
+mod settings_view;
+#[cfg_attr(windows, path = "terminal_windows.rs")]
 mod terminal;
+#[cfg_attr(windows, path = "transport_windows.rs")]
 mod transport;
 mod ui;
 mod wallpaper;
+#[cfg(windows)]
+mod windows_frame;
+#[cfg(windows)]
+mod windows_typography;
 mod workspace;
 
 use gtk::{gio, prelude::*};
@@ -20,8 +28,10 @@ use std::{cell::RefCell, rc::Rc};
 fn main() -> gtk::glib::ExitCode {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     let helper = match args.first().and_then(|a| a.to_str()) {
+        #[cfg(unix)]
         Some("--ssh-askpass") => Some(transport::askpass()),
         Some("--serial") => Some(protocol::serial(&args[1..])),
+        #[cfg(unix)]
         Some("--proxy-connect") => Some(proxy::helper(&args[1..])),
         Some("--install-path-command") if args.len() == 1 => Some(path_command::install()),
         Some("--remove-path-command") if args.len() == 1 => Some(path_command::uninstall()),
@@ -48,6 +58,11 @@ fn main() -> gtk::glib::ExitCode {
                 gtk::glib::ExitCode::FAILURE
             }
         };
+    }
+    #[cfg(windows)]
+    {
+        windows_frame::configure_gtk();
+        windows_typography::configure_gtk();
     }
     let owner = Rc::new(RefCell::new(None::<Rc<workspace::Workspace>>));
     let application =

@@ -356,9 +356,7 @@ impl Terminal {
     }
 
     pub fn local_cwd(&self) -> Option<PathBuf> {
-        let pid = self.pid.get();
-        if pid > 0
-            && let Ok(path) = std::fs::read_link(format!("/proc/{pid}/cwd"))
+        if let Some(path) = process_cwd(self.pid.get())
             && path.is_dir()
         {
             return Some(path);
@@ -438,6 +436,42 @@ impl Terminal {
             }
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn process_cwd(pid: i32) -> Option<PathBuf> {
+    if pid <= 0 {
+        return None;
+    }
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn process_cwd(pid: i32) -> Option<PathBuf> {
+    if pid <= 0 {
+        return None;
+    }
+    let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as c_int;
+    // The kernel fills the whole structure or returns a short result.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if written != size {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    let path = info.pvi_cdir.vip_path.as_flattened();
+    let bytes = unsafe { std::slice::from_raw_parts(path.as_ptr().cast::<u8>(), path.len()) };
+    let raw = CStr::from_bytes_until_nul(bytes).ok()?.to_bytes();
+    let path = PathBuf::from(OsStr::from_bytes(raw));
+    path.is_absolute().then_some(path)
 }
 
 fn draw_highlights(

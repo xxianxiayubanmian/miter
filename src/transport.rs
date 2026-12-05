@@ -1320,15 +1320,16 @@ fn kill_process_group(child: &mut Child) {
 }
 
 fn isolate_child(command: &mut Command) {
-    #[cfg(target_os = "linux")]
     unsafe {
         command.pre_exec(|| {
             if libc::setsid() == -1 {
                 return Err(io::Error::last_os_error());
             }
+            #[cfg(target_os = "linux")]
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
                 return Err(io::Error::last_os_error());
             }
+            #[cfg(target_os = "linux")]
             if libc::getppid() == 1 {
                 return Err(io::Error::from_raw_os_error(libc::ESRCH));
             }

@@ -5,10 +5,11 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use gtk::gio;
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 use std::{
     ffi::OsString,
     io::{self, Read, Write},
-    os::fd::AsRawFd,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -26,9 +27,7 @@ pub fn local_spawn(bookmark: &Bookmark, settings: &WorkspaceData, cwd: PathBuf) 
     } else if !settings.shell.is_empty() {
         OsString::from(&settings.shell)
     } else {
-        std::env::var_os("SHELL")
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "/bin/bash".into())
+        default_shell()
     };
     let args = if !bookmark.exec_linux.is_empty() || !bookmark.exec_linux_args.is_empty() {
         &bookmark.exec_linux_args
@@ -41,11 +40,39 @@ pub fn local_spawn(bookmark: &Bookmark, settings: &WorkspaceData, cwd: PathBuf) 
     spawn(argv, cwd)
 }
 
+#[cfg(unix)]
+fn default_shell() -> OsString {
+    std::env::var_os("SHELL")
+        .filter(|shell| !shell.is_empty())
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                "/bin/zsh".into()
+            } else {
+                "/bin/bash".into()
+            }
+        })
+}
+
+#[cfg(windows)]
+fn default_shell() -> OsString {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let system = PathBuf::from(root).join("System32");
+    let powershell = system.join(r"WindowsPowerShell\v1.0\powershell.exe");
+    if powershell.is_file() {
+        powershell
+    } else {
+        system.join("cmd.exe")
+    }
+    .into_os_string()
+}
+
 fn spawn(argv: Vec<OsString>, cwd: PathBuf) -> Spawn {
     Spawn {
         argv,
         cwd,
         env: Vec::new(),
+        #[cfg(windows)]
+        ssh: None,
     }
 }
 
@@ -100,10 +127,7 @@ pub fn launch(bookmark: &Bookmark, data: &WorkspaceData, local: PathBuf) -> Resu
             ])
         }
         "serial" => {
-            ensure!(
-                Path::new(&bookmark.path).is_absolute(),
-                "串口需要绝对设备路径，如 /dev/ttyUSB0"
-            );
+            validate_serial_path(&bookmark.path)?;
             terminal(vec![
                 std::env::current_exe()?.into_os_string(),
                 "--serial".into(),
@@ -246,6 +270,22 @@ fn authority(host: &str, port: u16) -> Result<String> {
     })
 }
 
+pub(crate) fn validate_serial_path(path: &str) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let device = path.strip_prefix(r"\\.\").unwrap_or(path);
+        let valid = device
+            .get(..3)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("COM"))
+            && device[3..].bytes().all(|b| b.is_ascii_digit())
+            && device[3..].parse::<u32>().is_ok_and(|number| number > 0);
+        ensure!(valid, "请输入 Windows 串口名称，如 COM3");
+    }
+    #[cfg(unix)]
+    ensure!(Path::new(path).is_absolute(), "请输入绝对串口设备路径");
+    Ok(())
+}
+
 pub fn start_local_path(bookmark: &Bookmark, settings: &WorkspaceData) -> PathBuf {
     if !bookmark.start_directory_local.is_empty() {
         local_dir(&bookmark.start_directory_local)
@@ -344,6 +384,7 @@ pub fn serial(args: &[OsString]) -> Result<()> {
         bail!("invalid serial launch options");
     };
     let path = path.to_str().context("串口路径必须是 UTF-8")?;
+    validate_serial_path(path)?;
     let baud = baud.to_str().context("无效波特率")?.parse()?;
     let port = serialport::new(path, baud)
         .data_bits(match data.to_str() {
@@ -370,9 +411,25 @@ pub fn serial(args: &[OsString]) -> Result<()> {
             _ => FlowControl::None,
         })
         .timeout(Duration::from_millis(250));
-    let mut port = port
+    let port = port
         .open_native()
         .with_context(|| format!("无法打开串口 {path}"))?;
+    let tx = match tx.to_str().unwrap_or_default() {
+        "\n" | "lf" => b"\n".as_slice(),
+        "\r\n" | "crlf" => b"\r\n".as_slice(),
+        _ => b"\r".as_slice(),
+    };
+    serial_io(port, path, baud, tx, rx.to_str().unwrap_or_default())
+}
+
+#[cfg(unix)]
+fn serial_io(
+    mut port: serialport::TTYPort,
+    path: &str,
+    baud: u32,
+    tx: &[u8],
+    rx: &str,
+) -> Result<()> {
     let _raw = RawTty::new(libc::STDIN_FILENO)?;
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
@@ -392,11 +449,6 @@ pub fn serial(args: &[OsString]) -> Result<()> {
     ];
     let mut buf = [0; 8192];
     let mut converted = Vec::with_capacity(2 * buf.len());
-    let tx = match tx.to_str().unwrap_or_default() {
-        "\n" | "lf" => b"\n".as_slice(),
-        "\r\n" | "crlf" => b"\r\n".as_slice(),
-        _ => b"\r".as_slice(),
-    };
     let mut previous_cr = false;
     loop {
         let ready = unsafe { libc::poll(entries.as_mut_ptr(), entries.len() as _, -1) };
@@ -418,17 +470,7 @@ pub fn serial(args: &[OsString]) -> Result<()> {
             if n == 0 {
                 return Ok(());
             }
-            converted.clear();
-            let exit = buf[..n].iter().position(|&b| b == 0x1d);
-            for &b in &buf[..exit.unwrap_or(n)] {
-                if b == b'\r' {
-                    converted.extend_from_slice(tx);
-                } else {
-                    converted.push(b);
-                }
-            }
-            port.write_all(&converted)?;
-            if exit.is_some() {
+            if write_serial(&mut port, &buf[..n], tx, &mut converted)? {
                 return Ok(());
             }
         }
@@ -437,28 +479,141 @@ pub fn serial(args: &[OsString]) -> Result<()> {
                 Err(e) if e.kind() == io::ErrorKind::TimedOut => continue,
                 r => r?,
             };
-            converted.clear();
-            for &b in &buf[..n] {
-                match rx.to_str() {
-                    Some("lf_to_crlf") if b == b'\n' && !previous_cr => {
-                        converted.extend_from_slice(b"\r\n")
-                    }
-                    Some("cr_to_crlf") if b == b'\r' => converted.extend_from_slice(b"\r\n"),
-                    Some("cr_to_crlf") if b == b'\n' && previous_cr => (),
-                    _ => converted.push(b),
-                }
-                previous_cr = b == b'\r';
-            }
-            stdout.write_all(&converted)?;
-            stdout.flush()?;
+            write_serial_output(&mut stdout, &buf[..n], rx, &mut previous_cr, &mut converted)?;
         }
     }
 }
 
+#[cfg(windows)]
+fn serial_io(
+    mut port: serialport::COMPort,
+    path: &str,
+    baud: u32,
+    tx: &[u8],
+    rx: &str,
+) -> Result<()> {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Console::{
+        ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode,
+        GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode,
+    };
+    struct RestoreConsole(HANDLE, u32);
+    impl Drop for RestoreConsole {
+        fn drop(&mut self) {
+            unsafe { SetConsoleMode(self.0, self.1) };
+        }
+    }
+    // ConPTY hosts a real Windows console for the helper. When used with a
+    // pipe, there is no console mode to change.
+    let mode = |handle, flags| {
+        let handle = unsafe { GetStdHandle(handle) };
+        let mut old = 0;
+        if unsafe { GetConsoleMode(handle, &mut old) } != 0
+            && unsafe { SetConsoleMode(handle, flags) } != 0
+        {
+            Some(RestoreConsole(handle, old))
+        } else {
+            None
+        }
+    };
+    let _input_mode = mode(STD_INPUT_HANDLE, ENABLE_VIRTUAL_TERMINAL_INPUT);
+    let _output_mode = mode(STD_OUTPUT_HANDLE, ENABLE_VIRTUAL_TERMINAL_PROCESSING | 1);
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "串口 {path} · {baud} baud · Ctrl+] 断开\r")?;
+    stdout.flush()?;
+    let mut writer = port.try_clone_native().context("无法创建串口写入通道")?;
+    let tx = tx.to_vec();
+    let (done, finished) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("miter-serial-input".into())
+        .spawn(move || {
+            let result = (|| {
+                let mut input = io::stdin().lock();
+                let mut bytes = [0; 8192];
+                let mut converted = Vec::with_capacity(2 * bytes.len());
+                loop {
+                    let n = input.read(&mut bytes)?;
+                    if n == 0 || write_serial(&mut writer, &bytes[..n], &tx, &mut converted)? {
+                        return Ok(());
+                    }
+                }
+            })();
+            let _ = done.send(result);
+        })?;
+    let mut bytes = [0; 8192];
+    let mut converted = Vec::with_capacity(2 * bytes.len());
+    let mut previous_cr = false;
+    loop {
+        if let Ok(result) = finished.try_recv() {
+            return result;
+        }
+        match port.read(&mut bytes) {
+            Ok(n) => write_serial_output(
+                &mut stdout,
+                &bytes[..n],
+                rx,
+                &mut previous_cr,
+                &mut converted,
+            )?,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                ) =>
+            {
+                ()
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn write_serial(
+    port: &mut impl Write,
+    bytes: &[u8],
+    tx: &[u8],
+    converted: &mut Vec<u8>,
+) -> io::Result<bool> {
+    converted.clear();
+    let exit = bytes.iter().position(|&b| b == 0x1d);
+    for &b in &bytes[..exit.unwrap_or(bytes.len())] {
+        if b == b'\r' {
+            converted.extend_from_slice(tx);
+        } else {
+            converted.push(b);
+        }
+    }
+    port.write_all(converted)?;
+    Ok(exit.is_some())
+}
+
+fn write_serial_output(
+    stdout: &mut impl Write,
+    bytes: &[u8],
+    rx: &str,
+    previous_cr: &mut bool,
+    converted: &mut Vec<u8>,
+) -> io::Result<()> {
+    converted.clear();
+    for &b in bytes {
+        match rx {
+            "lf_to_crlf" if b == b'\n' && !*previous_cr => converted.extend_from_slice(b"\r\n"),
+            "cr_to_crlf" if b == b'\r' => converted.extend_from_slice(b"\r\n"),
+            "cr_to_crlf" if b == b'\n' && *previous_cr => (),
+            _ => converted.push(b),
+        }
+        *previous_cr = b == b'\r';
+    }
+    stdout.write_all(converted)?;
+    stdout.flush()
+}
+
+#[cfg(unix)]
 struct RawTty {
     fd: i32,
     before: libc::termios,
 }
+#[cfg(unix)]
 impl RawTty {
     fn new(fd: i32) -> io::Result<Self> {
         let mut state = std::mem::MaybeUninit::uninit();
@@ -474,6 +629,7 @@ impl RawTty {
         Ok(Self { fd, before })
     }
 }
+#[cfg(unix)]
 impl Drop for RawTty {
     fn drop(&mut self) {
         unsafe {
