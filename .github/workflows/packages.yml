@@ -67,12 +67,17 @@ jobs:
           persist-credentials: false
       - name: Build, install and smoke-test Arch Linux package
         run: |
+          image=public.ecr.aws/docker/library/archlinux:latest
+          if ! docker pull "$image"; then
+            image=archlinux:latest
+            docker pull "$image"
+          fi
           docker run --rm \
             -e HOST_UID="$(id -u)" \
             -e HOST_GID="$(id -g)" \
             -v "$GITHUB_WORKSPACE:/work" \
             -w /work \
-            archlinux:latest \
+            "$image" \
             bash -euxo pipefail -c '
               pacman -Syu --noconfirm --needed \
                 base-devel rust pkgconf gtk3 vte3 openssl sqlite librsvg \
