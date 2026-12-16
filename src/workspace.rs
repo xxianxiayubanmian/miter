@@ -40,7 +40,7 @@ impl Dock {
     fn icon(self) -> &'static str {
         match self {
             Self::Files => "folder",
-            Self::Commands => "terminal",
+            Self::Commands => "code",
             Self::Monitor(tool) => tool.icon(),
         }
     }
@@ -207,6 +207,7 @@ pub struct Workspace {
     panes: gtk::Paned,
     stack: gtk::Stack,
     tab_row: gtk::Box,
+    tab_drag: gtk::GestureDrag,
     sessions: RefCell<Vec<Rc<Session>>>,
     active: Cell<Option<u64>>,
     next_key: Cell<u64>,
@@ -298,6 +299,7 @@ impl Workspace {
         main.set_vexpand(true);
         body.pack2(&main, true, false);
         let panes = gtk::Paned::new(gtk::Orientation::Horizontal);
+        ui::class(&panes, "workspace-panes");
         panes.set_hexpand(true);
         panes.set_vexpand(true);
         let work = vbox(0);
@@ -307,7 +309,6 @@ impl Workspace {
         panes.pack1(&work, true, false);
         let strip = hbox(6);
         ui::class(&strip, "window-strip");
-        ui::class(&strip, "work-strip");
         let strip_toggle = shell_button("panel-left", "显示或隐藏连接栏");
         strip.pack_start(&strip_toggle, false, false, 0);
         let tab_scroller =
@@ -400,34 +401,39 @@ impl Workspace {
         dock_body.set_vexpand(true);
         dock_scroll.add(&dock_body);
         dock.pack_start(&dock_scroll, true, true, 0);
-        let rail_widget = vbox(5);
+        let rail_widget = vbox(6);
         ui::class(&rail_widget, "rail");
-        rail_widget.set_width_request(40);
-        rail_widget.set_valign(gtk::Align::Fill);
+        rail_widget.set_width_request(42);
         rail_widget.set_vexpand(true);
-
+        let rail_button = |icon: &str, label: &str| {
+            let button = ui::lucide_button_sized(icon, label, 18);
+            ui::class(&button, "rail-button");
+            button.set_can_focus(false);
+            button
+        };
         let mut rail = Vec::new();
-        for kind in [
-            Dock::Files,
-            Dock::Commands,
-            Dock::Monitor(Tool::Docker),
-            Dock::Monitor(Tool::Processes),
-            Dock::Monitor(Tool::History),
-            Dock::Monitor(Tool::Network),
-            Dock::Monitor(Tool::Metrics),
-        ] {
-            let b = gtk::Button::new();
-            ui::class(&b, "rail-button");
-            b.set_focus_on_click(false);
-            b.set_can_focus(false);
-            b.add(&ui::lucide(kind.icon(), 16, ui::Ink::Current));
-            b.set_tooltip_text(Some(kind.label()));
-            if let Some(accessible) = b.accessible() {
-                accessible.set_name(kind.label());
-            }
-            rail_widget.pack_start(&b, false, false, 0);
-            rail.push((kind, b));
-        }
+        let mut add_tool = |kind: Dock| {
+            let button = rail_button(kind.icon(), kind.label());
+            rail_widget.pack_start(&button, false, false, 0);
+            rail.push((kind, button));
+        };
+        add_tool(Dock::Commands);
+        add_tool(Dock::Monitor(Tool::History));
+        add_tool(Dock::Files);
+        let manage_commands = rail_button("sparkles", "管理命令片段");
+        rail_widget.add(&manage_commands);
+        let switch_session = rail_button("layers", "切换到下一个会话");
+        switch_session.set_action_name(Some("win.next-tab"));
+        rail_widget.add(&switch_session);
+        add_tool(Dock::Monitor(Tool::Docker));
+        let find = rail_button("scan", "查找终端内容");
+        find.set_action_name(Some("win.find"));
+        rail_widget.add(&find);
+        add_tool(Dock::Monitor(Tool::Processes));
+        add_tool(Dock::Monitor(Tool::Network));
+        add_tool(Dock::Monitor(Tool::Metrics));
+        let appearance = rail_button("palette", "外观设置");
+        rail_widget.pack_end(&appearance, false, false, 0);
         content.pack_end(&rail_widget, false, false, 0);
 
         window.connect_button_press_event(|window, event| {
@@ -485,6 +491,7 @@ impl Workspace {
             settings_back: RefCell::new(None),
             settings_section: RefCell::new("appearance".into()),
             sidebar,
+            tab_drag: gtk::GestureDrag::new(&tab_scroller),
             tab_scroller,
             strip_toggle: strip_toggle.clone(),
             search,
@@ -506,7 +513,7 @@ impl Workspace {
             selected_tool: Cell::new(None),
             base_files: RefCell::new(None),
             command_pane: RefCell::new(None),
-            dock_width: Cell::new(424),
+            dock_width: Cell::new(390),
         });
 
         let weak = Rc::downgrade(&workspace);
@@ -600,6 +607,8 @@ impl Workspace {
             workspace.clicked(&button, |w| w.open_local());
         }
         workspace.clicked(&settings_button, |w| w.open_settings(None));
+        workspace.clicked(&appearance, |w| w.open_settings(Some("appearance")));
+        workspace.clicked(&manage_commands, |w| w.commands());
         workspace.clicked(&new_group, |w| w.new_group());
         workspace.clicked(&new_host, |w| w.edit_connection(None));
         workspace.clicked(&side_toggle, |w| w.toggle_sidebar());
@@ -713,8 +722,8 @@ impl Workspace {
             }
             glib::Propagation::Proceed
         });
+        workspace.wire_tab_drag();
         workspace.rebuild_connections();
-        workspace.update_tab_strip();
         workspace.dock.show_all();
         workspace.dock.hide();
         workspace.dock.set_no_show_all(true);
@@ -1502,31 +1511,15 @@ impl Workspace {
     }
     fn edit_connection(self: &Rc<Self>, current: Option<Bookmark>) {
         let groups = self.data.borrow().groups.clone();
-        match dialogs::connection(
+        let (mut bookmark, connect) = match dialogs::connection(
             &self.window,
             current.as_ref(),
             &groups,
             self.profile.directory(),
         ) {
-            Some(ConnectionAction::Connect(bookmark)) => self.open(bookmark),
-            Some(ConnectionAction::Save(mut bookmark)) => {
-                let mut draft = self.data.borrow().clone();
-                if bookmark.id.is_empty() {
-                    bookmark.id = glib::uuid_string_random().into();
-                }
-                let group = bookmark.group.trim().to_string();
-                if !group.is_empty() && !draft.groups.iter().any(|g| g == &group) {
-                    draft.groups.push(group);
-                }
-                if let Some(b) = draft.bookmarks.iter_mut().find(|b| b.id == bookmark.id) {
-                    *b = bookmark;
-                } else {
-                    draft.bookmarks.push(bookmark);
-                }
-                if self.update_profile(draft) {
-                    self.rebuild_connections();
-                }
-            }
+            Some(ConnectionAction::Connect(b)) if current.is_some() => return self.open(b),
+            Some(ConnectionAction::Connect(b)) => (b, true),
+            Some(ConnectionAction::Save(b)) => (b, false),
             Some(ConnectionAction::Remove) => {
                 if let Some(bookmark) = current {
                     let mut draft = self.data.borrow().clone();
@@ -1535,8 +1528,34 @@ impl Workspace {
                         self.rebuild_connections();
                     }
                 }
+                return;
             }
-            None => (),
+            None => return,
+        };
+        let mut draft = self.data.borrow().clone();
+        if bookmark.id.is_empty() {
+            bookmark.id = glib::uuid_string_random().into();
+        }
+        let group = bookmark.group.trim();
+        if !group.is_empty() && !draft.groups.iter().any(|g| g == group) {
+            draft.groups.push(group.to_owned());
+        }
+        let launch = connect.then(|| bookmark.clone());
+        if let Some(b) = draft.bookmarks.iter_mut().find(|b| b.id == bookmark.id) {
+            *b = bookmark;
+        } else {
+            draft.bookmarks.push(bookmark);
+        }
+        if !self.update_profile(draft) {
+            return;
+        }
+        if let Some(bookmark) = &launch {
+            self.collapsed.borrow_mut().remove(&bookmark.group);
+            self.search.set_text("");
+        }
+        self.rebuild_connections();
+        if let Some(bookmark) = launch {
+            self.open(bookmark);
         }
     }
 
@@ -1810,9 +1829,10 @@ impl Workspace {
         self.clicked(&close, move |w| w.close(key));
         self.stack.add_named(&session.page, &session.name());
         session.page.show_all();
+        self.tab_row.pack_start(&session.tab, false, false, 0);
+        session.tab.show_all();
         self.sessions.borrow_mut().push(session.clone());
         self.update_landing();
-        self.update_tab_strip();
         let show_files = matches!(&session.endpoint, Endpoint::Ftp(_))
             || matches!(&session.endpoint, Endpoint::Ssh(_))
                 && session.bookmark.enable_sftp != Some(false)
@@ -1966,24 +1986,86 @@ impl Workspace {
         }
     }
 
-    fn update_tab_strip(&self) {
-        let sessions = self.sessions.borrow();
-        for child in self.tab_row.children() {
-            if !sessions
-                .iter()
-                .any(|session| std::ptr::eq(session.tab.upcast_ref::<gtk::Widget>(), &child))
+    fn wire_tab_drag(self: &Rc<Self>) {
+        // Viewport coordinates stay stable when a tab changes position underneath the pointer.
+        let drag = &self.tab_drag;
+        drag.set_button(1);
+        drag.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let source = Rc::new(Cell::new(None));
+        let weak = Rc::downgrade(self);
+        let dragging = source.clone();
+        drag.connect_drag_update(move |gesture, dx, _| {
+            let Some(w) = weak.upgrade() else { return };
+            let Some((x, y)) = gesture.start_point() else {
+                return;
+            };
+            let key = if let Some(key) = dragging.get() {
+                key
+            } else {
+                if !w.tab_scroller.drag_check_threshold(0, 0, dx as i32, 0) {
+                    return;
+                }
+                let sessions = w.sessions.borrow();
+                let Some(tab) = sessions.iter().find(|session| {
+                    w.tab_scroller
+                        .translate_coordinates(&session.tab, x as i32, y as i32)
+                        .is_some_and(|(tx, ty)| {
+                            (0..session.tab.allocated_width()).contains(&tx)
+                                && (0..session.tab.allocated_height()).contains(&ty)
+                        })
+                }) else {
+                    gesture.set_state(gtk::EventSequenceState::Denied);
+                    return;
+                };
+                if !gesture.set_state(gtk::EventSequenceState::Claimed) {
+                    return;
+                }
+                dragging.set(Some(tab.key));
+                ui::class(&tab.tab, "dragging");
+                tab.key
+            };
+            w.move_tab(key, (x + dx).round() as i32);
+        });
+        let weak = Rc::downgrade(self);
+        let finish = move || {
+            if let Some(key) = source.take()
+                && let Some(w) = weak.upgrade()
+                && let Some(tab) = w.sessions.borrow().iter().find(|s| s.key == key)
             {
-                self.tab_row.remove(&child);
+                tab.tab.style_context().remove_class("dragging");
             }
-        }
+        };
+        let cancel = finish.clone();
+        drag.connect_cancel(move |_, _| cancel());
+        drag.connect_drag_end(move |_, _, _| finish());
+    }
+
+    fn move_tab(&self, key: u64, x: i32) {
+        let mut sessions = self.sessions.borrow_mut();
+        let Some(from) = sessions.iter().position(|s| s.key == key) else {
+            return;
+        };
+        let mut to = from;
         for (index, session) in sessions.iter().enumerate() {
-            if session.tab.parent().is_none() {
-                self.tab_row.pack_start(&session.tab, false, false, 0);
+            let tab = &session.tab;
+            let Some((middle, _)) =
+                tab.translate_coordinates(&self.tab_scroller, tab.allocated_width() / 2, 0)
+            else {
+                continue;
+            };
+            if index < from && x <= middle {
+                to = index;
+                break;
             }
-            // Reorder in place: reparenting live tabs would drop focus and the chip state.
-            self.tab_row.reorder_child(&session.tab, index as i32);
+            if index > from && x >= middle {
+                to = index;
+            }
         }
-        self.tab_row.show_all();
+        if from != to {
+            let session = sessions.remove(from);
+            self.tab_row.reorder_child(&session.tab, to as i32);
+            sessions.insert(to, session);
+        }
     }
 
     fn switch(self: &Rc<Self>, key: Option<u64>) {
@@ -2029,7 +2111,7 @@ impl Workspace {
         let next = entries.get(index).or_else(|| entries.last()).map(|s| s.key);
         drop(entries);
         self.stack.remove(&removed.page);
-        self.update_tab_strip();
+        self.tab_row.remove(&removed.tab);
         self.update_landing();
         if self.active.get() == Some(key) {
             self.switch(next);

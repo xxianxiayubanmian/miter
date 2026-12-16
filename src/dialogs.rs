@@ -42,6 +42,11 @@ pub fn connection(
     icon_dir: &Path,
 ) -> Option<ConnectionAction> {
     let initial = current.cloned().unwrap_or_default();
+    let connect_label = if current.is_some() {
+        "连接"
+    } else {
+        "保存并连接"
+    };
     let dialog = ui::dialogue(
         if current.is_some() {
             "编辑主机"
@@ -49,7 +54,7 @@ pub fn connection(
             "创建主机"
         },
         parent,
-        &[("取消", CANCEL), ("保存", SAVE), ("连接", ACCEPT)],
+        &[("取消", CANCEL), ("保存", SAVE), (connect_label, ACCEPT)],
     );
     if current.is_some() {
         let remove = dialog.add_button("删除书签", REMOVE);

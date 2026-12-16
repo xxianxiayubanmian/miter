@@ -49,19 +49,22 @@ const MARKER_DOCKER: &str = "__MISAKI_DOCKER_VERSION__";
 const MARKER_COMPOSE: &str = "__MISAKI_COMPOSE_VERSION__";
 const MARKER_CONTAINERS: &str = "__MISAKI_CONTAINERS__";
 const MARKER_VOLUMES: &str = "__MISAKI_VOLUMES__";
+const MARKER_UNUSED: &str = "__MISAKI_UNUSED_VOLUMES__";
 const MARKER_IMAGES: &str = "__MISAKI_IMAGES__";
 const MARKER_NETWORKS: &str = "__MISAKI_NETWORKS__";
 
-const MARKERS: [&str; 6] = [
+const MARKERS: [&str; 7] = [
     MARKER_DOCKER,
     MARKER_COMPOSE,
     MARKER_CONTAINERS,
     MARKER_VOLUMES,
+    MARKER_UNUSED,
     MARKER_IMAGES,
     MARKER_NETWORKS,
 ];
 
-/// Read one inventory. Only the optional Compose version may be unavailable.
+/// Older daemons may not support the usage filter. Only emit its marker on
+/// success: an empty result means every volume is referenced, not unknown.
 const INVENTORY_SCRIPT: &str = r#"set -e
 printf '__MISAKI_DOCKER_VERSION__\n'
 docker version --format '{{.Server.Version}}'
@@ -71,6 +74,9 @@ printf '__MISAKI_CONTAINERS__\n'
 docker ps -a --no-trunc --format '{{json .}}'
 printf '__MISAKI_VOLUMES__\n'
 docker volume ls --format '{{json .}}'
+if unused=$(docker volume ls --filter dangling=true --quiet 2>/dev/null); then
+    printf '__MISAKI_UNUSED_VOLUMES__\n%s\n' "$unused"
+fi
 printf '__MISAKI_IMAGES__\n'
 docker images --no-trunc --format '{{json .}}'
 printf '__MISAKI_NETWORKS__\n'
@@ -99,15 +105,6 @@ impl Tab {
             Self::Volumes => "卷",
             Self::Images => "镜像",
             Self::Networks => "网络",
-        }
-    }
-
-    fn icon(self) -> &'static str {
-        match self {
-            Self::Containers => "container",
-            Self::Volumes => "hard-drive",
-            Self::Images => "image",
-            Self::Networks => "network",
         }
     }
 }
@@ -238,6 +235,7 @@ struct VolumeRow {
     driver: String,
     scope: String,
     mountpoint: String,
+    unused: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -323,14 +321,13 @@ impl DockerPane {
     pub(super) fn new(endpoint: Endpoint) -> Rc<Self> {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
         ui::class(&root, "tool-panel");
-        root.set_size_request(260, -1);
-        ui::bounds(&root, 10, 12, 10);
+        ui::class(&root, "docker-panel");
+        ui::bounds(&root, 14, 14, 6);
         let (header, subtitle, refresh_button) = heading(Tool::Docker, "读取中…");
         root.pack_start(&header, false, false, 0);
 
-        let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         ui::class(&tabs, "tool-tabs");
-        ui::bounds(&tabs, 2, 0, 2);
         let tabs_scroll =
             gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
         tabs_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
@@ -348,11 +345,11 @@ impl DockerPane {
                 accessible.set_name(&format!("{}标签页", tab.title()));
             }
             let content = gtk::Box::new(gtk::Orientation::Horizontal, 5);
-            content.pack_start(&ui::lucide(tab.icon(), 13, ui::Ink::Muted), false, false, 0);
+            content.set_halign(gtk::Align::Center);
             let name = gtk::Label::new(Some(tab.title()));
             name.set_xalign(0.0);
             let count = gtk::Label::new(Some("—"));
-            ui::class(&count, "tool-secondary");
+            ui::class(&count, "docker-count");
             content.pack_start(&name, false, false, 0);
             content.pack_start(&count, false, false, 0);
             button.add(&content);
@@ -368,6 +365,7 @@ impl DockerPane {
         root.pack_start(&scrolled, true, true, 0);
 
         let status = ui::text("尚未读取 Docker 数据。", "tool-secondary");
+        status.set_no_show_all(true);
         status.set_line_wrap(true);
         status.set_max_width_chars(58);
         ui::bounds(&status, 2, 2, 0);
@@ -446,8 +444,9 @@ impl DockerPane {
         self.loading.set(true);
         self.refresh_button.set_sensitive(false);
         self.update_controls();
-        self.subtitle.set_text("正在读取 Docker 数据…");
-        self.set_status("正在读取 Docker 数据…", false);
+        if self.snapshot.borrow().is_none() {
+            self.subtitle.set_text("正在读取 Docker 数据…");
+        }
 
         let endpoint = self.endpoint.clone();
         let weak = Rc::downgrade(self);
@@ -476,8 +475,8 @@ impl DockerPane {
                     self.render_subtitle();
                     self.update_controls();
                 }
-                let summary = self.summary_text();
-                self.set_status(summary, false);
+                self.subtitle.set_tooltip_text(Some(&self.summary_text()));
+                self.status.hide();
             }
             Err(error) => {
                 let detail = clean_error(&error);
@@ -490,6 +489,7 @@ impl DockerPane {
                 } else {
                     self.render_subtitle();
                 }
+                self.subtitle.set_tooltip_text(None);
                 self.set_status(format!("读取失败：{detail}"), true);
             }
         }
@@ -885,11 +885,23 @@ impl DockerPane {
             self.add_empty("当前没有 Docker 卷。");
             return;
         }
-        for volume in &snapshot.volumes {
-            let secondary = join_fields(&[volume.driver.as_str(), volume.scope.as_str()]);
-            let row = self.inventory_row(&volume.name, &secondary, None);
-            if !volume.mountpoint.is_empty() {
-                row.set_tooltip_text(Some(&volume.mountpoint));
+        for (unused, title) in [
+            (Some(false), "IN USE"),
+            (Some(true), "UNUSED"),
+            (None, "卷"),
+        ] {
+            let volumes = snapshot.volumes.iter().filter(|v| v.unused == unused);
+            let count = volumes.clone().count();
+            if count == 0 {
+                continue;
+            }
+            let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            ui::class(&header, "volume-heading");
+            header.add(&ui::text(title, "tool-secondary"));
+            header.add(&ui::text(&count.to_string(), "docker-count"));
+            self.body.add(&header);
+            for volume in volumes {
+                self.body.add(&volume_row(volume));
             }
         }
     }
@@ -1001,6 +1013,7 @@ impl DockerPane {
 
     fn set_status(&self, text: impl Into<String>, error: bool) {
         self.status.set_text(&text.into());
+        self.status.show();
         let context = self.status.style_context();
         context.remove_class("danger");
         context.remove_class("tool-good");
@@ -1072,13 +1085,13 @@ fn collect_snapshot_windows(endpoint: &Endpoint) -> ui::TaskResult<Snapshot> {
     .iter()
     .filter_map(parse_container)
     .collect();
-    let volumes = parse_json_lines(&docker_section(
+    let volume_list = docker_section(endpoint, &["volume", "ls", "--format", "{{json .}}"])?;
+    let unused = docker_section(
         endpoint,
-        &["volume", "ls", "--format", "{{json .}}"],
-    )?)
-    .iter()
-    .filter_map(parse_volume)
-    .collect();
+        &["volume", "ls", "--filter", "dangling=true", "--quiet"],
+    )
+    .ok();
+    let volumes = parse_volumes(&volume_list, unused.as_deref());
     let images = parse_json_lines(&docker_section(
         endpoint,
         &["images", "--no-trunc", "--format", "{{json .}}"],
@@ -1144,10 +1157,10 @@ fn parse_snapshot(source: &str) -> anyhow::Result<Snapshot> {
         .iter()
         .filter_map(parse_container)
         .collect();
-    let volumes = parse_json_lines(section_text(&sections, MARKER_VOLUMES))
-        .iter()
-        .filter_map(parse_volume)
-        .collect();
+    let volumes = parse_volumes(
+        section_text(&sections, MARKER_VOLUMES),
+        sections.get(MARKER_UNUSED).map(String::as_str),
+    );
     let images = parse_json_lines(section_text(&sections, MARKER_IMAGES))
         .iter()
         .filter_map(parse_image)
@@ -1277,17 +1290,24 @@ fn compose_working_dir(labels: &HashMap<String, String>) -> String {
         .unwrap_or_default()
 }
 
-fn parse_volume(value: &Value) -> Option<VolumeRow> {
-    let name = text_field(value, "Name");
-    if name.is_empty() {
-        return None;
-    }
-    Some(VolumeRow {
-        name,
-        driver: text_field(value, "Driver"),
-        scope: text_field(value, "Scope"),
-        mountpoint: text_field(value, "Mountpoint"),
-    })
+fn parse_volumes(source: &str, unused: Option<&str>) -> Vec<VolumeRow> {
+    let unused = unused.map(|names| names.lines().map(str::trim).collect::<HashSet<_>>());
+    parse_json_lines(source)
+        .iter()
+        .filter_map(|value| {
+            let name = text_field(value, "Name");
+            if name.is_empty() {
+                return None;
+            }
+            Some(VolumeRow {
+                unused: unused.as_ref().map(|names| names.contains(name.as_str())),
+                name,
+                driver: text_field(value, "Driver"),
+                scope: text_field(value, "Scope"),
+                mountpoint: text_field(value, "Mountpoint"),
+            })
+        })
+        .collect()
 }
 
 fn parse_image(value: &Value) -> Option<ImageRow> {
@@ -2166,6 +2186,40 @@ impl DockerPane {
 // Small display helpers
 // ---------------------------------------------------------------------------
 
+fn volume_row(volume: &VolumeRow) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    ui::class(&row, "tool-row");
+    ui::class(&row, "volume-row");
+    row.add(&ui::lucide("database", 16, ui::Ink::Muted));
+    let details = gtk::Box::new(gtk::Orientation::Vertical, 3);
+    let title = ellipsized(&volume.name, "volume-name", 36);
+    title.set_tooltip_text(Some(&volume.name));
+    details.add(&title);
+    let (source, hint) = if volume.mountpoint.is_empty() {
+        if !volume.scope.is_empty() {
+            details.add(&ellipsized(&volume.scope, "tool-secondary", 40));
+        }
+        (title, "复制卷名称")
+    } else {
+        let path = ellipsized(&volume.mountpoint, "tool-secondary", 40);
+        path.set_tooltip_text(Some(&volume.mountpoint));
+        details.add(&path);
+        (path, "复制挂载路径")
+    };
+    details.set_valign(gtk::Align::Center);
+    row.pack_start(&details, true, true, 0);
+    let driver = ellipsized(&volume.driver, "tool-secondary", 8);
+    driver.set_tooltip_text(Some(&join_fields(&[&volume.driver, &volume.scope])));
+    row.add(&driver);
+    let copy = ui::lucide_button_sized("copy", hint, 15);
+    copy.set_valign(gtk::Align::Center);
+    copy.connect_clicked(move |_| {
+        gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).set_text(&source.text());
+    });
+    row.add(&copy);
+    row
+}
+
 fn ellipsized(text: &str, class: &str, max_chars: i32) -> gtk::Label {
     let label = ui::text(text, class);
     label.set_ellipsize(pango::EllipsizeMode::End);
@@ -2414,6 +2468,25 @@ mod tests {
         let snapshot = parse_snapshot(&source).expect("docker without compose");
         assert_eq!(snapshot.compose_version, None);
         assert_eq!(first_version_line("v2.29.7\n"), "v2.29.7");
+    }
+
+    #[test]
+    fn volume_groups_follow_exact_daemon_names_and_distinguish_missing_usage() {
+        let source = inventory_source(&[]);
+        let snapshot = parse_snapshot(&source).unwrap();
+        assert_eq!(snapshot.volumes[0].unused, None);
+        for (names, expected) in [("shop_data", true), ("shop_data_old", false), ("", false)] {
+            let inventory = source.replace(
+                MARKER_IMAGES,
+                &format!("{MARKER_UNUSED}\n{names}\n{MARKER_IMAGES}"),
+            );
+            let snapshot = parse_snapshot(&inventory).unwrap();
+            assert_eq!(snapshot.volumes[0].unused, Some(expected));
+            assert_eq!(
+                snapshot.volumes[0].mountpoint,
+                "/var/lib/docker/volumes/shop_data/_data"
+            );
+        }
     }
 
     #[test]

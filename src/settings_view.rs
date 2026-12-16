@@ -356,12 +356,11 @@ pub fn build(
     bg_grid.attach(&preview_row, 0, 3, 2, 1);
 
     opacity.connect_value_changed({
-        let preview = Rc::downgrade(&preview);
+        // Keep the preview controller alive for as long as this page is mounted.
+        let preview = preview.clone();
         let mark_dirty = mark_dirty.clone();
         move |slider| {
-            if let Some(preview) = preview.upgrade() {
-                preview.set_opacity(slider.value().round() as u8);
-            }
+            preview.set_opacity(slider.value().round() as u8);
             mark_dirty();
         }
     });
@@ -760,7 +759,6 @@ pub fn build(
     // 8. External CLI page ----------------------------------------------------
     let cli_page_col = page_column();
     let cli = cli_settings::page(current.external_cli_enabled);
-    ui::class(&cli.widget, "settings-card");
     cli.enabled.connect_state_set({
         let mark_dirty = mark_dirty.clone();
         move |_, _| {
@@ -851,7 +849,7 @@ pub fn build(
     ui::class(&path_row, "settings-list-row");
     let path_copy = vbox(2);
     path_copy.pack_start(&ui::text("本地配置目录", "field-label"), false, false, 0);
-    let path_label = ui::text(&dir_display, "tool-mono");
+    let path_label = ui::text(&dir_display, "settings-path");
     path_label.set_selectable(true);
     path_label.set_line_wrap(true);
     path_label.set_line_wrap_mode(pango::WrapMode::WordChar);

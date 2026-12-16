@@ -42,8 +42,8 @@ impl Tool {
 
     pub fn icon(self) -> &'static str {
         match self {
-            Self::Docker => "container",
-            Self::Processes => "list-tree",
+            Self::Docker => "docker",
+            Self::Processes => "sliders",
             Self::History => "history",
             Self::Network => "network",
             Self::Metrics => "activity",
@@ -99,11 +99,7 @@ impl Monitor {
 fn heading(tool: Tool, subtitle: &str) -> (gtk::Box, gtk::Label, gtk::Button) {
     let header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     ui::class(&header, "tool-heading");
-    let mark = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    ui::class(&mark, "panel-mark");
-    mark.set_valign(gtk::Align::Center);
-    mark.add(&ui::lucide(tool.icon(), 16, ui::Ink::Text));
-    header.pack_start(&mark, false, false, 0);
+    header.pack_start(&ui::lucide(tool.icon(), 20, ui::Ink::Text), false, false, 0);
     let copy = gtk::Box::new(gtk::Orientation::Vertical, 2);
     copy.pack_start(&ui::text(tool.label(), "tool-title"), false, false, 0);
     let subtitle = ui::narrow(subtitle, "tool-secondary");
@@ -111,9 +107,6 @@ fn heading(tool: Tool, subtitle: &str) -> (gtk::Box, gtk::Label, gtk::Button) {
     copy.pack_start(&subtitle, false, false, 0);
     header.pack_start(&copy, true, true, 0);
     let refresh = ui::lucide_button("refresh-cw", "刷新");
-    let close = ui::lucide_button("x", "关闭工具面板");
-    close.set_action_name(Some("win.close-dock"));
-    header.pack_end(&close, false, false, 0);
     header.pack_end(&refresh, false, false, 0);
     (header, subtitle, refresh)
 }

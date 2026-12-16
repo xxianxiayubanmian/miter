@@ -360,13 +360,12 @@ struct SocketRow {
 
 impl SocketRow {
     fn new(socket: &Socket) -> Self {
-        let icon = ui::icon("network-workgroup-symbolic", 14);
+        let icon = ui::lucide("wifi", 16, ui::Ink::Current);
         ui::class(&icon, "tool-good");
 
         let proto = gtk::Label::new(None);
         proto.set_xalign(0.0);
         ui::class(&proto, "tool-chip");
-        ui::class(&proto, "tool-mono");
         let state = gtk::Label::new(None);
         state.set_xalign(0.0);
         ui::class(&state, "tool-chip");
@@ -378,22 +377,21 @@ impl SocketRow {
         phrase.set_max_width_chars(16);
 
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        ui::class(&top, "tool-row");
         top.pack_start(&icon, false, false, 0);
         top.pack_start(&proto, false, false, 0);
         top.pack_start(&state, false, false, 0);
         top.pack_end(&phrase, false, false, 0);
 
         let local_caption = ui::text("本地", "tool-secondary");
-        let peer_caption = ui::text("远程", "tool-secondary");
+        let peer_caption = ui::text("远端", "tool-secondary");
         let process_caption = ui::text("进程", "tool-secondary");
         for caption in [&local_caption, &peer_caption, &process_caption] {
             caption.set_width_chars(2);
             caption.set_xalign(0.0);
         }
 
-        let local = value_label("tool-mono", pango::EllipsizeMode::Middle);
-        let peer = value_label("tool-mono", pango::EllipsizeMode::Middle);
+        let local = value_label("socket-address", pango::EllipsizeMode::Middle);
+        let peer = value_label("socket-address", pango::EllipsizeMode::Middle);
         let process = value_label("", pango::EllipsizeMode::End);
         let owner = ui::text("", "tool-secondary");
         owner.set_xalign(1.0);
@@ -402,21 +400,19 @@ impl SocketRow {
 
         let grid = gtk::Grid::new();
         grid.set_column_spacing(8);
-        grid.set_row_spacing(3);
+        grid.set_row_spacing(7);
         grid.set_hexpand(true);
         grid.attach(&local_caption, 0, 0, 1, 1);
-        grid.attach(&local, 1, 0, 1, 1);
+        grid.attach(&local, 1, 0, 2, 1);
         grid.attach(&peer_caption, 0, 1, 1, 1);
-        grid.attach(&peer, 1, 1, 1, 1);
+        grid.attach(&peer, 1, 1, 2, 1);
         grid.attach(&process_caption, 0, 2, 1, 1);
         grid.attach(&process, 1, 2, 1, 1);
         grid.attach(&owner, 2, 2, 1, 1);
 
-        let card = gtk::Box::new(gtk::Orientation::Vertical, 7);
+        let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
         ui::class(&card, "tool-card");
-        ui::class(&card, "tool-card-pad");
         card.set_hexpand(true);
-        card.set_margin_bottom(2);
         card.add(&top);
         card.add(&grid);
 
@@ -560,8 +556,8 @@ impl NetworkPane {
     pub(super) fn new(endpoint: Endpoint) -> Rc<Self> {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
         ui::class(&root, "tool-panel");
-        root.set_size_request(260, -1);
-        ui::bounds(&root, 10, 12, 10);
+        ui::class(&root, "connections");
+        ui::bounds(&root, 14, 14, 6);
 
         let (header, subtitle, refresh_button) = heading(Tool::Network, "TCP / UDP 套接字");
         root.pack_start(&header, false, false, 0);
@@ -600,7 +596,8 @@ impl NetworkPane {
         states.set_hexpand(true);
         states.set_tooltip_text(Some("按连接状态筛选"));
 
-        let filters = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let filters = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        filters.set_homogeneous(true);
         filters.pack_start(&protocols, true, true, 0);
         filters.pack_start(&states, true, true, 0);
         root.pack_start(&filters, false, false, 0);
@@ -773,9 +770,9 @@ impl NetworkPane {
     fn update_subtitle(&self) {
         let sockets = self.sockets.borrow();
         let (total, listening, connected) = summarize(&sockets);
-        self.subtitle.set_text(&format!(
-            "共 {total} 条 · {listening} 个监听端口 · {connected} 条已连接"
-        ));
+        let summary = format!("共 {total} 条 · {listening} 个监听端口 · {connected} 条已连接");
+        self.subtitle.set_text(&summary);
+        self.subtitle.set_tooltip_text(Some(&summary));
     }
 
     /// Applies search and dropdown filters without rebuilding rows.  Rows for

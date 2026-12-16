@@ -1,6 +1,6 @@
 [package]
 name = "miter"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 license = "MIT"
 readme = false
@@ -25,7 +25,7 @@ url = "2.5"
 zeroize = "1.8"
 
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
-sysinfo = { version = "0.39", default-features = false, features = ["system", "network", "user"] }
+sysinfo = { version = "0.39", default-features = false, features = ["system", "network", "user", "disk"] }
 
 [target.'cfg(windows)'.dependencies]
 os_pipe = "1.2"

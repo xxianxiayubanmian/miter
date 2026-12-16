@@ -58,10 +58,12 @@ icon_table!(
     "chevron-down",
     "chevron-right",
     "cloud-upload",
+    "code",
     "container",
     "copy",
     "cpu",
     "database",
+    "docker",
     "download",
     "eye",
     "eye-off",
@@ -84,6 +86,7 @@ icon_table!(
     "monitor",
     "network",
     "package",
+    "palette",
     "panel-left",
     "pencil",
     "play",
@@ -91,11 +94,14 @@ icon_table!(
     "power",
     "refresh-cw",
     "rotate-cw",
+    "scan",
     "search",
     "search-x",
     "server",
     "settings",
     "shield",
+    "sliders",
+    "sparkles",
     "square-terminal",
     "terminal",
     "thermometer",
@@ -491,6 +497,8 @@ pub fn set_theme(provider: &gtk::CssProvider, light: bool) {
 @define-color accent-bg #162a40;
 @define-color info #8cc2ff;
 @define-color warning #ffc978;
+@define-color metric-ok #10b981;
+@define-color metric-warm #f59e0b;
 @define-color danger #ff8a80;
 @define-color sidebar-bg #151a22;
 @define-color sidebar-row #1c222d;
@@ -525,6 +533,8 @@ pub fn set_theme(provider: &gtk::CssProvider, light: bool) {
 @define-color accent-bg #e3eefc;
 @define-color info #0071e3;
 @define-color warning #b25000;
+@define-color metric-ok #007c57;
+@define-color metric-warm #a84e00;
 @define-color danger #ff3b30;
 @define-color sidebar-bg #f2f2f7;
 @define-color sidebar-row #f7f7f7;
@@ -550,22 +560,7 @@ window.misaki, dialog.misaki, menu, popover, tooltip {
   font-family: \"Inter Variable\", \"Microsoft YaHei UI\", \"Microsoft YaHei\", \"Segoe UI\", sans-serif;
   font-size: 13px;
 }
-.misaki .wallpaper .work-card,
-.misaki .wallpaper .work-strip,
-.misaki .wallpaper .sidebar,
-.misaki .wallpaper .dock-card,
-.misaki .wallpaper .rail,
-.misaki .wallpaper .settings-view,
-.misaki .wallpaper .settings-main,
-.misaki .wallpaper .settings-top-strip { background: transparent; }
-.misaki .wallpaper .settings-nav {
-  background: alpha(@sidebar-bg, 0.62);
-  border-right-color: alpha(@text, 0.10);
-}
-.misaki .wallpaper .settings-card {
-  background: alpha(@panel, 0.68);
-  border-color: alpha(@text, 0.12);
-}
+.misaki .wallpaper .sidebar-split { background: transparent; }
 .misaki .wallpaper .settings-back,
 .misaki .wallpaper .settings-list-row,
 .misaki .wallpaper .settings-action-btn {
@@ -625,8 +620,6 @@ window.misaki, dialog.misaki, menu, popover, tooltip {
 .misaki .wallpaper .dock-card entry,
 .misaki .wallpaper .dock-card .path-bar,
 .misaki .wallpaper .dock-card .panel-mark,
-.misaki .wallpaper .dock-card .tool-card,
-.misaki .wallpaper .dock-card .tool-tabs,
 .misaki .wallpaper .dock-card .process-sort,
 .misaki .wallpaper .dock-card .files-notebook > header tab:checked,
 .misaki .wallpaper .dock-card .tool-panel combobox button,
@@ -638,7 +631,6 @@ window.misaki, dialog.misaki, menu, popover, tooltip {
   background: alpha(@panel, 0.46);
   border-color: alpha(@text, 0.10);
 }
-.misaki .wallpaper .dock-card .tool-tabs button.active,
 .misaki .wallpaper .dock-card .process-sort-button.active {
   background: alpha(@panel, 0.82);
   border-color: alpha(@text, 0.14);
@@ -662,11 +654,6 @@ window.misaki, dialog.misaki, menu, popover, tooltip {
 .misaki .wallpaper button.icon-button.shell-icon.close:hover { background: @danger; color: #ffffff; }
 
 .misaki .welcome-title, .misaki .welcome-subtitle { font-family: inherit; }
-.misaki.opaque-dialog { background-color: @modal-bg; border-radius: 0; }
-.misaki.opaque-dialog decoration { border: 0; margin: 0; box-shadow: none; }
-.misaki.opaque-dialog .dialog-header { background-color: @modal-bg; }
-.misaki.opaque-dialog .glass-body { background-color: @modal-bg; }
-.misaki.opaque-dialog .dialog-action-area { background-color: @modal-bg; }
 ";
     #[cfg(not(windows))]
     const PLATFORM_CSS: &str = "";
@@ -723,7 +710,8 @@ pub fn dialogue_opt(
     );
     class(&dialog, "misaki");
     class(&dialog.content_area(), "glass-body");
-    prepare_dialog_frame(&dialog);
+    #[cfg(windows)]
+    crate::windows_frame::install(dialog.upcast_ref());
     install_titlebar(&dialog, title);
     dialog.set_resizable(true);
     dialog.set_default_width(540);
@@ -742,25 +730,6 @@ where
     // when started from the nested dialog loop or an active file chooser.
     // SAFETY: Callers have already read the response and no longer use the widgets.
     unsafe { dialog.destroy() };
-}
-
-fn prepare_dialog_frame(window: &impl IsA<gtk::Window>) {
-    let window = window.upcast_ref::<gtk::Window>();
-    #[cfg(windows)]
-    {
-        class(window, "opaque-dialog");
-        crate::windows_frame::install(window);
-    }
-    #[cfg(not(windows))]
-    {
-        let widget = window.upcast_ref::<gtk::Widget>();
-        widget.set_app_paintable(true);
-        if let Some(screen) = widget.screen()
-            && let Some(visual) = screen.rgba_visual()
-        {
-            widget.set_visual(Some(&visual));
-        }
-    }
 }
 
 fn is_interactive_widget(widget: &gtk::Widget) -> bool {

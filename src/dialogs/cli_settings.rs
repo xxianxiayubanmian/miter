@@ -82,10 +82,8 @@ pub(crate) struct CliPage {
 
 pub(crate) fn page(enabled: bool) -> CliPage {
     let body = gtk::Box::new(gtk::Orientation::Vertical, 14);
-    ui::bounds(&body, 18, 20, 18);
-
     let access = grid();
-    ui::section(&access, 0, "外部访问");
+    access.attach(&ui::text("外部访问", "settings-card-title"), 0, 0, 2, 1);
     let toggle = gtk::Switch::new();
     toggle.set_active(enabled);
     toggle.set_halign(gtk::Align::End);
@@ -114,13 +112,19 @@ pub(crate) fn page(enabled: bool) -> CliPage {
     copy.set_can_focus(false);
     ui::class(&refresh, "settings-action-btn");
     ui::class(&copy, "settings-action-btn");
-    skill_actions.pack_start(&ui::text("Agent Skills", "section-kicker"), true, true, 0);
+    skill_actions.pack_start(
+        &ui::text("Agent Skills", "settings-card-title"),
+        true,
+        true,
+        0,
+    );
     skill_actions.pack_start(&refresh, false, false, 0);
     skill_actions.pack_start(&copy, false, false, 0);
     skills.attach(&skill_actions, 0, 0, 2, 1);
     let skill_notice = wrapping("安装技能不会开启 CLI 或修改 Shell 配置。", "tool-secondary");
     skills.attach(&skill_notice, 0, 1, 2, 1);
     let target_rows = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    target_rows.set_hexpand(true);
     let mut rows = Vec::new();
     let targets = targets();
     for target in targets {
@@ -128,13 +132,17 @@ pub(crate) fn page(enabled: bool) -> CliPage {
         ui::class(&row, "settings-list-row");
         let info = gtk::Box::new(gtk::Orientation::Vertical, 3);
         let heading = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        heading.pack_start(&ui::text(target.name, "field-label"), false, false, 0);
-        heading.pack_start(&ui::text(target.detail, "tool-secondary"), false, false, 0);
+        let name = ui::narrow(target.name, "settings-item-name");
+        name.set_tooltip_text(Some(target.name));
+        heading.pack_start(&name, false, false, 0);
+        let detail = ui::narrow(target.detail, "tool-secondary");
+        detail.set_tooltip_text(Some(target.detail));
+        heading.pack_start(&detail, true, true, 0);
         info.pack_start(&heading, false, false, 0);
-        let path_text = target.file.display().to_string();
-        let path = mono(&display_path(&target.file));
+        let path = ui::text(&display_path(&target.file), "settings-path");
+        path.set_selectable(true);
         path.set_ellipsize(pango::EllipsizeMode::Middle);
-        path.set_tooltip_text(Some(&path_text));
+        path.set_tooltip_text(Some(&target.file.to_string_lossy()));
         info.pack_start(&path, false, false, 0);
         let status = wrapping("", "tool-secondary");
         info.pack_start(&status, false, false, 0);
@@ -168,7 +176,7 @@ pub(crate) fn page(enabled: bool) -> CliPage {
     body.pack_start(&skills, false, false, 0);
 
     let usage = grid();
-    ui::section(&usage, 0, "命令行用法");
+    usage.attach(&ui::text("命令行用法", "settings-card-title"), 0, 0, 2, 1);
     usage.attach(
         &wrapping(
             "先列出连接，再按主机 ID 或完全一致的名称连接或执行命令。",
@@ -179,19 +187,17 @@ pub(crate) fn page(enabled: bool) -> CliPage {
         2,
         1,
     );
-    let commands = ui::text(
+    let commands = wrapping(
         "miter list --json\nmiter connect '主机 ID'\nmiter exec '主机 ID' -- 'uptime'",
-        "tool-mono",
+        "settings-example",
     );
-    commands.set_xalign(0.0);
     commands.set_selectable(true);
-    commands.set_line_wrap(true);
-    commands.set_line_wrap_mode(pango::WrapMode::WordChar);
+    commands.set_hexpand(true);
     usage.attach(&commands, 0, 2, 2, 1);
     body.pack_start(&usage, false, false, 0);
 
     let binary = grid();
-    ui::section(&binary, 0, "命令行工具");
+    binary.attach(&ui::text("命令行工具", "settings-card-title"), 0, 0, 2, 1);
     binary.attach(&path_command_controls(), 0, 1, 2, 1);
     body.pack_start(&binary, false, false, 0);
 
@@ -270,14 +276,17 @@ fn targets() -> Vec<Target> {
 
 fn path_command_controls() -> gtk::Box {
     let body = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    body.set_hexpand(true);
     let status = wrapping("", "tool-secondary");
-    let location = wrapping("", "tool-mono");
+    let location = wrapping("", "settings-path");
     location.set_selectable(true);
-    let binary = wrapping("", "tool-mono");
+    let binary = wrapping("", "settings-path");
     binary.set_selectable(true);
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let install = gtk::Button::with_label("安装命令");
     let remove = gtk::Button::with_label("移除命令");
+    ui::class(&install, "settings-action-btn");
+    ui::class(&remove, "settings-action-btn");
     buttons.pack_start(&install, false, false, 0);
     buttons.pack_start(&remove, false, false, 0);
     for label in [&status, &location, &binary] {
@@ -554,13 +563,6 @@ fn set_notice(label: &gtk::Label, text: &str, error: bool) {
     }
 }
 
-fn mono(text: &str) -> gtk::Label {
-    let label = ui::text(text, "tool-mono");
-    label.set_xalign(0.0);
-    label.set_selectable(true);
-    label
-}
-
 fn display_path(path: &std::path::Path) -> String {
     let home = model::home_dir();
     match path.strip_prefix(&home) {
@@ -571,6 +573,8 @@ fn display_path(path: &std::path::Path) -> String {
 
 fn grid() -> gtk::Grid {
     let grid = gtk::Grid::new();
+    ui::class(&grid, "settings-card");
+    grid.set_hexpand(true);
     grid.set_column_spacing(18);
     grid.set_row_spacing(11);
     grid
